@@ -27,6 +27,7 @@
 //! [`Archive::retain`] prunes channels below their watermark and the rest past the serving horizon.
 
 use crate::{
+	metrics::{DeliveryMetrics, Metrics},
 	mmr_size,
 	store::{ArchiveStore, Batch},
 	LOG_TARGET,
@@ -318,6 +319,7 @@ impl<S: ArchiveStore, H: Encode + Decode + Copy> MMRStoreWriteOps<Hash> for &Nod
 
 /// The sender-side archive. See the module docs.
 pub struct Archive<H, S> {
+	delivery: Option<DeliveryMetrics>,
 	store: S,
 	hash: core::marker::PhantomData<H>,
 }
@@ -329,7 +331,18 @@ where
 {
 	/// Open the archive in `store`, resuming at its persisted tip.
 	pub fn open(store: S) -> Self {
-		Self { store, hash: Default::default() }
+		Self { delivery: None, store, hash: Default::default() }
+	}
+
+	/// Enable delivery accounting. Its baseline is the first finalized state observed after
+	/// this call; earlier sends and their confirmations are excluded together.
+	pub fn with_metrics(mut self, metrics: Metrics) -> Self {
+		self.delivery = metrics.delivery();
+		self
+	}
+
+	pub(crate) fn metrics(&self) -> Metrics {
+		self.delivery.as_ref().map(DeliveryMetrics::metrics).unwrap_or_default()
 	}
 
 	/// The last imported block, or the anchor if finality discarded that block.
@@ -1074,6 +1087,16 @@ where
 		watermarks: Option<&BTreeMap<StreamId, u64>>,
 		horizon_cutoff: u64,
 	) -> Result<(), ArchiveError> {
+		self.retain_at(finalized, watermarks, horizon_cutoff, crate::worker::now())
+	}
+
+	pub(crate) fn retain_at(
+		&mut self,
+		finalized: H,
+		watermarks: Option<&BTreeMap<StreamId, u64>>,
+		horizon_cutoff: u64,
+		now: u64,
+	) -> Result<(), ArchiveError> {
 		let anchor = self.anchor()?;
 		let top = self.boundary(&finalized).ok_or(ArchiveError::UnknownBlock)?.number;
 		if anchor.is_some_and(|a| a.number > top) {
@@ -1156,6 +1179,16 @@ where
 			BTreeMap::new()
 		};
 		let at_finalized = self.state_at(&finalized).ok_or(ArchiveError::UnknownBlock)?;
+		if let Some(delivery) = &mut self.delivery {
+			let empty = BTreeMap::new();
+			let watermarks = watermarks.unwrap_or(&empty);
+			delivery.observe(
+				at_finalized.iter().map(|(stream, state)| (*stream, state.leaf_count)),
+				watermarks,
+				now,
+				|stream, position| self.store.get(&payload_key(stream, position)),
+			);
+		}
 		if let Some(marks) = watermarks {
 			self.clear_backfill(&mut batch, |stream| {
 				matches!(stream, StreamId::Channel { .. }) && !marks.contains_key(stream)

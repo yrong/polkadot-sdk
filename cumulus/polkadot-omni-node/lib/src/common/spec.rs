@@ -523,6 +523,7 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 							protocol,
 							para_id,
 							validator,
+							prometheus_registry.as_ref(),
 						)
 					},
 				);
