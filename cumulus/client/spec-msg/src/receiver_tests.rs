@@ -486,19 +486,17 @@ fn a_register_at_or_below_the_cursor_is_not_offered() {
 }
 
 #[test]
-fn a_head_too_big_for_the_first_request_is_asked_for_at_its_position() {
+fn an_undecodable_register_head_is_fetched_once_and_omitted() {
 	let sender = Sender::new();
 	let root = sender.author(vec![(ack(US), vec![vec![7; 100]])]);
 	let receiver = receiver(&sender, Budget::default());
 	let chain = Chain::default();
 
 	block_on(receiver.on_root(source(), root, &chain.wants()));
-	let requests = sender.requests(ack(US));
-	assert_eq!(requests.len(), 2);
-	assert_eq!(requests[0].start, None);
-	assert_eq!(requests[1].start, Some(MessagePosition(0)));
-	assert_eq!(requests[1].max_bytes, MAX_SPECULATIVE_MESSAGE_LEN);
-	// It is no register, so it is not offered.
+	assert_eq!(
+		sender.requests(ack(US)),
+		[crate::tests::head(ack(US), root, MAX_SPECULATIVE_MESSAGE_LEN)]
+	);
 	assert!(block_on(receiver.inherent_data(&chain.view(), &[])).registers.is_empty());
 }
 
