@@ -931,8 +931,6 @@ where
 		true
 	}
 
-	/// Read the head of `stream` under `root`. When the first budget is too small for the payload,
-	/// the response proves only the position, and the payload is asked for there.
 	async fn fetch_head(
 		&self,
 		source: ParaId,
