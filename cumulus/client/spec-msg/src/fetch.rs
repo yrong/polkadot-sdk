@@ -15,9 +15,8 @@
 // You should have received a copy of the GNU General Public License
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
-//! The requester side of `/spec-msg/fetch/1`: try the source's peers in turn and accept the
-//! first response that verifies under the named root. Some refusals are expected, so no peer is
-//! penalized.
+//! The requester side of `/spec-msg/fetch/1`. Responses are verified under the named root.
+//! Some refusals are expected, so no peer is penalized.
 
 use crate::{protocol::PROTOCOL_NAME, LOG_TARGET};
 use codec::{DecodeLimit, Encode};
@@ -44,8 +43,7 @@ pub trait Transport: Send + Sync {
 	async fn request(&self, peer: PeerId, request: Vec<u8>) -> Result<Vec<u8>, String>;
 }
 
-/// Rotates the first peer asked each round so a peer whose verified replies lack the needed
-/// payload delays only the rounds it leads.
+/// Rotates the first peer asked so a slow peer does not delay every round.
 pub(crate) struct Rotating<T: ?Sized> {
 	inner: Arc<T>,
 	rounds: Mutex<BTreeMap<ParaId, usize>>,
@@ -133,9 +131,9 @@ pub enum RequestError {
 	Diverged,
 }
 
-/// Send `request` to `source`'s peers until one response verifies. With `stored` (an inbound
-/// channel's local frontier) the response must also start from it; one that verifies on its own
-/// from another frontier at that leaf count ends the search with [`RequestError::Diverged`].
+/// Try the next peer if a verified reply omits all payloads while a leaf remains and any leaf fits.
+/// With `stored`, a proof from another frontier at the same leaf count ends the search with
+/// [`RequestError::Diverged`].
 pub async fn fetch<T: Transport + ?Sized>(
 	transport: &T,
 	source: ParaId,
@@ -177,7 +175,15 @@ pub async fn fetch<T: Transport + ?Sized>(
 			None => verify_messages(request, &response),
 		};
 		match verified {
-			Ok(()) => return Ok(response),
+			Ok(()) => {
+				if response.payloads.is_empty() &&
+					request.max_bytes >= MAX_SPECULATIVE_MESSAGE_LEN &&
+					response.extension.leaf_count > response.frontier.leaf_count()
+				{
+					continue;
+				}
+				return Ok(response);
+			},
 			Err(VerifyError::FrontierMismatch)
 				if stored.is_some_and(|stored| {
 					response.frontier.leaf_count() == stored.leaf_count()
