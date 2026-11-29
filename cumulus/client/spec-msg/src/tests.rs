@@ -1016,42 +1016,43 @@ fn a_channel_without_a_watermark_keeps_everything() {
 	assert_eq!(served(&archive, &messages(a, 0, root2, u32::MAX)).unwrap().len(), 4);
 }
 
-/// Two peers with the same archive. Only the second serves payloads.
+/// Peers serving the same archive with individual payload caps.
 struct ArchivePeers {
 	archive: Arc<TestArchive>,
-	peers: [PeerId; 2],
+	peers: Vec<(PeerId, u32)>,
+	requests: Mutex<Vec<(PeerId, MessagesRequest)>>,
 }
 
 impl ArchivePeers {
-	fn rotating(archive: Arc<TestArchive>) -> Rotating<Self> {
-		Rotating::new(Arc::new(Self { archive, peers: [PeerId::random(), PeerId::random()] }))
+	fn new(archive: Arc<TestArchive>, caps: &[u32]) -> Self {
+		let peers = caps.iter().map(|cap| (PeerId::random(), *cap)).collect();
+		Self { archive, peers, requests: Mutex::default() }
 	}
 }
 
 #[async_trait::async_trait]
 impl Transport for ArchivePeers {
 	fn peers(&self, _: ParaId) -> Vec<PeerId> {
-		self.peers.to_vec()
+		self.peers.iter().map(|(peer, _)| *peer).collect()
 	}
 
 	async fn request(&self, peer: PeerId, request: Vec<u8>) -> Result<Vec<u8>, String> {
 		let request = MessagesRequest::decode(&mut &request[..]).unwrap();
-		let cap = if peer == self.peers[0] { 0 } else { request.max_bytes };
-		Ok(self.archive.serve_messages(&request, cap).encode())
+		let (_, cap) = self.peers.iter().find(|(id, _)| *id == peer).unwrap();
+		let response = self.archive.serve_messages(&request, *cap);
+		self.requests.lock().push((peer, request));
+		Ok(response.encode())
 	}
 }
 
 #[test]
-fn archive_rounds_rotate_peers_for_backfill() {
+fn archive_backfill_tries_the_next_peer_in_the_same_round() {
 	let (seeded, full, model, root) = seeded_and_full();
 	let archive = RwLock::new(seeded);
-	let transport = ArchivePeers::rotating(full);
+	let transport = Rotating::new(Arc::new(ArchivePeers::new(full, &[0, u32::MAX])));
 	let stream = channel(1);
 	archive.write().retain(10, &[(stream, 2)].into(), 0).unwrap();
-	let round = || futures::executor::block_on(backfill(&archive, &10, 2000.into(), &transport));
-	round();
-	assert!(archive.read().backfill_pending().contains(&stream));
-	round();
+	futures::executor::block_on(backfill(&archive, &10, 2000.into(), &transport));
 	assert!(!archive.read().backfill_pending().contains(&stream));
 	assert_eq!(
 		served(&archive.read(), &messages(stream, 2, root, u32::MAX)),
@@ -1059,52 +1060,48 @@ fn archive_rounds_rotate_peers_for_backfill() {
 	);
 }
 
-struct RegisterPeer<'a> {
-	archive: &'a TestArchive,
-	peer: PeerId,
-	payload_cap: u32,
-	requests: Mutex<Vec<MessagesRequest>>,
-}
-
-#[async_trait::async_trait]
-impl Transport for RegisterPeer<'_> {
-	fn peers(&self, _: ParaId) -> Vec<PeerId> {
-		vec![self.peer]
-	}
-
-	async fn request(&self, _: PeerId, request: Vec<u8>) -> Result<Vec<u8>, String> {
-		let req = MessagesRequest::decode(&mut &request[..]).unwrap();
-		let response = self.archive.serve_messages(&req, self.payload_cap);
-		self.requests.lock().push(req);
-		Ok(response.encode())
-	}
-}
-
 #[test]
-fn a_register_read_requests_the_head_once_with_room_for_the_largest_leaf() {
+fn a_register_read_retries_the_same_head_request_after_a_position_only_reply() {
 	let mut archive = TestArchive::open(Arc::new(MemoryStore::default()));
 	let stream = ack(1000);
 	let leaf = vec![0xab; MAX_SPECULATIVE_MESSAGE_LEN as usize];
 	let root = import(&mut archive, &mut Model::default(), 1, vec![(stream, vec![leaf.clone()])]);
+	let archive = Arc::new(archive);
+	let request = head(stream, root, MAX_SPECULATIVE_MESSAGE_LEN);
 
-	for payload_cap in [MAX_SPECULATIVE_MESSAGE_LEN, 0] {
-		let peer = RegisterPeer {
-			archive: &archive,
-			peer: PeerId::random(),
-			payload_cap,
-			requests: Mutex::default(),
-		};
-		let result = futures::executor::block_on(crate::fetch::fetch_register_head(
-			&peer,
+	let peers = ArchivePeers::new(archive.clone(), &[0, MAX_SPECULATIVE_MESSAGE_LEN]);
+	let read = |peers: &ArchivePeers| {
+		futures::executor::block_on(crate::fetch::fetch_register_head(
+			peers,
 			2000.into(),
 			stream,
 			root,
-		));
-		assert_eq!(*peer.requests.lock(), [head(stream, root, MAX_SPECULATIVE_MESSAGE_LEN)]);
-		if payload_cap == 0 {
-			assert_eq!(result.unwrap_err(), RequestError::Unserved { refusals: vec![] });
-		} else {
-			assert_eq!(result.unwrap().1, leaf);
-		}
+		))
+	};
+	assert_eq!(read(&peers).unwrap().1, leaf);
+	assert_eq!(
+		*peers.requests.lock(),
+		[(peers.peers[0].0, request.clone()), (peers.peers[1].0, request.clone()),]
+	);
+
+	let only = ArchivePeers::new(archive, &[0]);
+	assert_eq!(read(&only).unwrap_err(), RequestError::Unserved { refusals: vec![] });
+	assert_eq!(*only.requests.lock(), [(only.peers[0].0, request)]);
+}
+
+#[test]
+fn fetch_accepts_an_empty_reply_at_the_tip_or_with_a_small_budget() {
+	let mut archive = TestArchive::open(Arc::new(MemoryStore::default()));
+	let stream = channel(1000);
+	let leaf = vec![0xab; MAX_SPECULATIVE_MESSAGE_LEN as usize];
+	let root = import(&mut archive, &mut Model::default(), 1, vec![(stream, vec![leaf])]);
+	let peers = ArchivePeers::new(Arc::new(archive), &[MAX_SPECULATIVE_MESSAGE_LEN]);
+	for (start, budget) in
+		[(1, MAX_SPECULATIVE_MESSAGE_LEN), (0, 0), (0, MAX_SPECULATIVE_MESSAGE_LEN - 1)]
+	{
+		let request = messages(stream, start, root, budget);
+		let response =
+			futures::executor::block_on(fetch(&peers, 2000.into(), &request, None)).unwrap();
+		assert!(response.payloads.is_empty());
 	}
 }
