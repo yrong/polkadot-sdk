@@ -131,9 +131,10 @@ pub enum RequestError {
 	Diverged,
 }
 
-/// Try the next peer if a verified reply omits all payloads while a leaf remains and any leaf fits.
-/// With `stored`, a proof from another frontier at the same leaf count ends the search with
-/// [`RequestError::Diverged`].
+/// Send `request` to `source`'s peers until one reply verifies and makes progress. A verified
+/// reply without payloads, while a leaf remains and the largest leaf fits the budget, goes to the
+/// next peer. With `stored`, a proof from another frontier at the same leaf count ends the search
+/// with [`RequestError::Diverged`].
 pub async fn fetch<T: Transport + ?Sized>(
 	transport: &T,
 	source: ParaId,
