@@ -477,7 +477,7 @@ where
 
 	/// Start an empty archive at `hash` from every stream's frontier there, for a node without the
 	/// state of earlier blocks. Only the peaks are stored, so each stream is served from its leaf
-	/// count at `hash` on, until [`Self::backfill`] fills what it owes below. The root over the
+	/// count at `hash` on, until `backfill` fills what it owes below. The root over the
 	/// frontiers is indexed unless `hash`'s header commits a different one; without a digest it is
 	/// the root the last sending block committed.
 	pub fn seed(

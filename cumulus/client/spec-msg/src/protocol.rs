@@ -52,7 +52,7 @@ pub const MAX_REQUEST_SIZE: u64 = 1024;
 
 /// Maximum payload bytes served per response, whatever the request's budget. The receiver asks for
 /// exactly this much ([`crate::receiver::FETCH_MAX_BYTES`]) and every other request for less, so a
-/// larger cap would only let peers that ask for more pin more of [`MAX_IN_FLIGHT_BYTES`].
+/// larger cap would only let peers that ask for more pin more of `MAX_IN_FLIGHT_BYTES`.
 pub const MAX_PAYLOAD_BYTES: u32 = 1024 * 1024;
 
 /// Room in a response for everything but the payload bytes: the result envelope, the frontier,
@@ -203,7 +203,7 @@ fn respond(
 /// as a blocking task.
 ///
 /// A peer has at most one response in flight (served, not yet sent); its other requests wait in
-/// its queue. Requests that would take the responses in flight past [`MAX_IN_FLIGHT_BYTES`] are
+/// its queue. Requests that would take the responses in flight past `MAX_IN_FLIGHT_BYTES` are
 /// refused.
 pub async fn run_request_handler<H, S>(
 	archive: Arc<RwLock<Archive<H, S>>>,
