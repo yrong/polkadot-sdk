@@ -444,10 +444,14 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 					(proto, config)
 				});
 
-			let spec_msg_requests = node_extra_args
-				.spec_msg
-				.as_ref()
-				.map(|_| spec_msg::register_protocol::<_, Net>(&mut net_config));
+			let spec_msg_protocol = match &node_extra_args.spec_msg {
+				Some(_) => Some(
+					spec_msg::register_protocol::<_, Net>(&mut net_config, &*relay_chain_interface)
+						.await
+						.map_err(|e| sc_service::Error::Application(e.into()))?,
+				),
+				None => None,
+			};
 
 			let (network, system_rpc_tx, tx_handler_controller, sync_service, bitswap_handle) =
 				build_network(BuildNetworkParams {
@@ -497,8 +501,8 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 			}
 
 			let spec_msg_receiver =
-				node_extra_args.spec_msg.as_ref().zip(spec_msg_requests).and_then(
-					|(config, requests)| {
+				node_extra_args.spec_msg.as_ref().zip(spec_msg_protocol).and_then(
+					|(config, protocol)| {
 						spec_msg::start(
 							config,
 							client.clone(),
@@ -506,7 +510,7 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 							network.clone(),
 							relay_chain_interface.clone(),
 							&task_manager,
-							requests,
+							protocol,
 							para_id,
 							validator,
 						)
