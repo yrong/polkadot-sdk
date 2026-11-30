@@ -19,7 +19,8 @@
 //!
 //! - [`Archive`]: the own chain's sends, served under the root a requester names.
 //! - [`run_archiver`]: keeps the archive current through reorgs and retention.
-//! - [`fetch_protocol_config`] and [`run_request_handler`]: the `/spec-msg/fetch/1` protocol.
+//! - [`fetch_protocol_config`] and [`run_request_handler`]: the fetch protocol, named by
+//!   [`protocol_name`].
 //! - [`fetch()`]: the requester, which verifies each response before accepting it.
 //! - [`run_backfill`]: restores a seeded archive's missing history from its own peers.
 //! - [`Receiver`]: fetches under each source's newest included root, keeps what verifies, builds
@@ -40,7 +41,7 @@ pub mod worker;
 
 pub use archive::{Archive, ArchiveError, Tip};
 pub use fetch::{fetch, NetworkTransport, RequestError, Transport};
-pub use protocol::{fetch_protocol_config, run_request_handler, PROTOCOL_NAME};
+pub use protocol::{fetch_protocol_config, protocol_name, run_request_handler};
 pub use receiver::{Budget, ChainView, Receiver, SourceWants};
 pub use relay::{relay_has_api, NEWEST_INCLUDED_PROVIDES, NEWEST_INCLUDED_PROVIDES_VERSION};
 pub use service::{assembler, inherent_data, run_receiver};

@@ -16,8 +16,8 @@
 
 //! Speculative messaging in `NodeSpec::start_node`.
 //!
-//! Every node with `--enable-spec-msg` archives the own chain's sends and serves them over
-//! `/spec-msg/fetch/1`. A collator also runs the receiver: it fetches from the source chains'
+//! Every node with `--enable-spec-msg` archives the own chain's sends and serves them over the
+//! fetch protocol. A collator also runs the receiver: it fetches from the source chains'
 //! static peers (`--spec-msg-peer`), feeds the messaging inherent and assembles the lifts of each
 //! collation. All of it stays idle while the runtime has no `SpecMsgApi`.
 
@@ -26,8 +26,8 @@ use crate::common::{
 	ConstructNodeRuntimeApi, NodeBlock,
 };
 use cumulus_client_spec_msg::{
-	fetch_protocol_config, run_archiver, run_backfill, run_receiver, run_request_handler, Archive,
-	AuxArchiveStore, Budget, NetworkTransport, Receiver, Transport,
+	fetch_protocol_config, protocol_name, run_archiver, run_backfill, run_receiver,
+	run_request_handler, Archive, AuxArchiveStore, Budget, NetworkTransport, Receiver, Transport,
 };
 use cumulus_primitives_core::ParaId;
 use cumulus_relay_chain_interface::RelayChainInterface;
@@ -35,9 +35,10 @@ use parachains_common_types::Hash;
 use sc_network::{
 	config::{FullNetworkConfiguration, IncomingRequest, MultiaddrWithPeerId},
 	service::traits::NetworkService,
-	NetworkBackend, NetworkRequest,
+	NetworkBackend, NetworkRequest, ProtocolName,
 };
 use sc_service::TaskManager;
+use sp_runtime::generic::BlockId;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Speculative messaging configuration.
@@ -50,14 +51,22 @@ pub struct SpecMsgConfig {
 /// The receiver a collator feeds its inherent and collations from.
 pub(crate) type SpecMsgReceiver = Arc<Receiver<Hash, dyn Transport>>;
 
-/// Register `/spec-msg/fetch/1` in the network configuration. Returns the inbound requests
-/// for [`start`].
-pub(crate) fn register_protocol<Block: NodeBlock, Net: NetworkBackend<Block, Hash>>(
+/// Register the fetch protocol in the network configuration. Returns its name and the inbound
+/// requests for [`start`].
+pub(crate) async fn register_protocol<Block: NodeBlock, Net: NetworkBackend<Block, Hash>>(
 	net_config: &mut FullNetworkConfiguration<Block, Hash, Net>,
-) -> async_channel::Receiver<IncomingRequest> {
-	let (config, requests) = fetch_protocol_config::<Block, Net>();
+	relay_chain_interface: &dyn RelayChainInterface,
+) -> Result<(ProtocolName, async_channel::Receiver<IncomingRequest>), String> {
+	let relay_genesis = relay_chain_interface
+		.header(BlockId::Number(0))
+		.await
+		.map_err(|e| format!("spec-msg: cannot read the relay chain genesis: {e}"))?
+		.ok_or("spec-msg: the relay chain has no genesis header")?
+		.hash();
+	let name = protocol_name(relay_genesis);
+	let (config, requests) = fetch_protocol_config::<Block, Net>(name.clone());
 	net_config.add_request_response_protocol(config);
-	requests
+	Ok((name, requests))
 }
 
 /// Spawn the archiver and the request handler and, on a collator, the receiver.
@@ -68,7 +77,7 @@ pub(crate) fn start<Block, RuntimeApi>(
 	network: Arc<dyn NetworkService>,
 	relay_chain_interface: Arc<dyn RelayChainInterface>,
 	task_manager: &TaskManager,
-	requests: async_channel::Receiver<IncomingRequest>,
+	(protocol, requests): (ProtocolName, async_channel::Receiver<IncomingRequest>),
 	para_id: ParaId,
 	collator: bool,
 ) -> Option<SpecMsgReceiver>
@@ -87,7 +96,7 @@ where
 		}
 	}
 	let network: Arc<dyn NetworkRequest + Send + Sync> = network;
-	let transport: Arc<dyn Transport> = Arc::new(NetworkTransport::new(network, peers));
+	let transport: Arc<dyn Transport> = Arc::new(NetworkTransport::new(network, protocol, peers));
 
 	let spawner = task_manager.spawn_handle();
 	spawner.spawn_blocking(
