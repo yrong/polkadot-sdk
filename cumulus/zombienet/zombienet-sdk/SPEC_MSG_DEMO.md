@@ -116,7 +116,7 @@ The following trace predates single-use lanes. Today 2001 publishes one `Open` r
 | 21:36:24.019 | charlie | `spec-msg: Archived block #14 …: 1 sends, committing …` | The archive can serve the message. |
 | 21:36:36.003 | alice | `runtime::inclusion: Recording provides root 0xe02a… of para 2000` | Inclusion (checkpoint 3), 12 s after the send. |
 | 21:36:36.011 | dave | `spec-msg: New root 0xe02a… of 2000: fetching` | The receiver sees the root. |
-| 21:36:36.012 | charlie | `spec-msg: Served a spec-msg fetch request from <peer>: 85 bytes` | The server side of the fetch, over `/spec-msg/fetch/1`. |
+| 21:36:36.012 | charlie | `spec-msg: Served a spec-msg fetch request from <peer>: 85 bytes` | The server side of the fetch, over `/<relay genesis hash>/spec-msg/fetch/1`. |
 | 21:36:36.012 | dave | `spec-msg: Root 0xe02a… of 2000: fetch settled in 1.3ms` | Pull fetch from charlie's archive. |
 | 21:36:36.013 | dave | `spec-msg: Messaging inherent: 1 streams` | The collator plans the inherent. |
 | 21:36:36.017 | dave | `runtime::spec-msg: Block 16: committed streams root 0xd726… over 1 touched streams` | Consume (checkpoint 4). The root is 2001's updated `Ack` register. |
