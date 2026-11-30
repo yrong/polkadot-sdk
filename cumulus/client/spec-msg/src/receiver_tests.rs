@@ -710,11 +710,14 @@ fn the_runtime_cap_clamps_the_budget() {
 
 	// Within the budget, all three streams fit.
 	assert_eq!(block_on(receiver.inherent_data(&view_of(wants.clone(), 16), &[])).len(), 3);
-	// Two slots: the register read goes first, and one channel gets the other.
+	// Two slots: the register read takes its half, and one channel gets the other.
 	let data = block_on(receiver.inherent_data(&view_of(wants.clone(), 2), &[]));
 	assert_eq!((data.len(), data.registers.len(), data.channels.len()), (2, 1, 1));
-	// One slot: the register read.
+	// One slot: registers get none of it before channels, as in the runtime's trim.
 	let data = block_on(receiver.inherent_data(&view_of(wants, 1), &[]));
+	assert_eq!((data.len(), data.channels.len()), (1, 1));
+	// One slot and no channel data: the register read takes the slot after the channels.
+	let data = block_on(receiver.inherent_data(&view_of(lanes(0, true), 1), &[]));
 	assert_eq!((data.len(), data.registers.len()), (1, 1));
 }
 
@@ -1039,12 +1042,12 @@ fn a_register_read_in_the_bundle_leaves_its_slot_to_a_channel() {
 	block_on(receiver.on_root(source(), root1, &chain.wants()));
 	let first = chain.block(&receiver);
 
-	// A newer register and channel data; one stream slot per block.
+	// A newer register and channel data; two stream slots per block, one of them for registers.
 	let root2 =
 		sender.author(vec![(ack(US), vec![register(1).encode()]), (channel(US), payloads(1, 2))]);
 	block_on(receiver.on_root(source(), root2, &chain.wants()));
-	let view = ChainView { max_touched_streams: 1, ..chain.view() };
-	// The runtime reads the register once per bundle: the slot goes to the channel.
+	let view = ChainView { max_touched_streams: 2, ..chain.view() };
+	// The runtime reads the register once per bundle: it is not offered again.
 	let data = block_on(receiver.inherent_data(&view, &[first.clone()]));
 	assert!(data.registers.is_empty());
 	assert_eq!(data.channels[&in_id(0)].len(), 2);
