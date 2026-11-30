@@ -15,14 +15,14 @@
 // You should have received a copy of the GNU General Public License
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
-//! The `/spec-msg/fetch/1` request-response protocol. Not genesis-scoped, since the two ends are
-//! on different chains. Nothing is trusted by connection: the requester verifies each response
-//! under the `StreamsRoot` it named. A server that cannot serve answers with a typed `FetchError`;
-//! a request that does not decode is refused without detail.
+//! The spec-msg fetch request-response protocol. Nothing is trusted by connection: the requester
+//! verifies each response under the `StreamsRoot` it named. A server that cannot serve answers with
+//! a typed `FetchError`; a request that does not decode is refused without detail.
 
 use crate::{archive::Archive, store::ArchiveStore, LOG_TARGET};
 use codec::{Decode, DecodeLimit, Encode};
 use cumulus_primitives_spec_messaging::MessagesRequest;
+use cumulus_relay_chain_interface::PHash;
 use futures::{
 	channel::oneshot,
 	future::{self, Either, Fuse},
@@ -44,8 +44,10 @@ use std::{
 	time::Duration,
 };
 
-/// The protocol name.
-pub const PROTOCOL_NAME: &str = "/spec-msg/fetch/1";
+/// The protocol name, scoped by the genesis hash of the relay chain both ends share.
+pub fn protocol_name(relay_genesis: PHash) -> ProtocolName {
+	format!("/{relay_genesis:x}/spec-msg/fetch/1").into()
+}
 
 /// Maximum encoded request size. A request is a stream id, a position, a root and a budget.
 pub const MAX_REQUEST_SIZE: u64 = 1024;
@@ -92,10 +94,11 @@ const MAX_DECODE_DEPTH: u32 = 16;
 /// The protocol config to register with the network, and the receiver of inbound requests for
 /// [`run_request_handler`].
 pub fn fetch_protocol_config<B: BlockT, N: NetworkBackend<B, <B as BlockT>::Hash>>(
+	name: ProtocolName,
 ) -> (N::RequestResponseProtocolConfig, async_channel::Receiver<IncomingRequest>) {
 	let (inbound_tx, inbound_rx) = async_channel::bounded(INBOUND_QUEUE_SIZE);
 	let config = N::request_response_config(
-		ProtocolName::from(PROTOCOL_NAME),
+		name,
 		Vec::new(),
 		MAX_REQUEST_SIZE,
 		MAX_RESPONSE_SIZE,
@@ -198,7 +201,7 @@ fn respond(
 	handed
 }
 
-/// Serve inbound `/spec-msg/fetch/1` requests from `archive` until the network closes the
+/// Serve inbound fetch requests from `archive` until the network closes the
 /// channel and the queued requests are answered. Reads the archive store synchronously; spawn it
 /// as a blocking task.
 ///
