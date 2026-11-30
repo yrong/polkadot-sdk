@@ -604,8 +604,8 @@ where
 	}
 
 	/// Choose the items within the budget, from what the pool holds under each source's newest
-	/// root. Register reads go first: one leaf each, so channel backlogs cannot take every stream
-	/// slot and stall our own sends. Both lists start from a position that rotates each block, so
+	/// root, in the runtime's trim order: registers up to half the stream slots, then channels,
+	/// then the remaining registers. Both lists start from a position that rotates each block, so
 	/// no source's backlog takes every block. A register the bundle read already (`bundle` holds
 	/// its streams) is not offered: `create_inherent` reads one once per bundle.
 	fn plan(
@@ -615,7 +615,7 @@ where
 	) -> Vec<Planned> {
 		let Budget { max_streams, max_reads, max_payloads, max_bytes } = self.budget;
 		let max_streams = max_streams.min(view.max_touched_streams);
-		let (mut streams, mut reads, mut payloads, mut bytes) = (0u32, 0u32, 0u32, 0u64);
+		let (mut streams, mut payloads, mut bytes) = (0u32, 0u32, 0u64);
 		let mut planned = Vec::new();
 		let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
 		let state = self.state.lock();
@@ -632,8 +632,10 @@ where
 			})
 			.collect();
 		let (first, rest) = registers.split_at(rotation % registers.len().max(1));
+		let max_reads = max_reads.min(max_streams) as usize;
+		let mut ready = Vec::new();
 		for (source, id, cursor) in rest.iter().chain(first) {
-			if streams >= max_streams || reads >= max_reads {
+			if ready.len() >= max_reads {
 				break;
 			}
 			let stream = id.peer_ack_stream(self.us).1;
@@ -652,9 +654,7 @@ where
 			let Some(endpoint) = extended(&head.frontier, std::iter::once(&head.payload)) else {
 				continue;
 			};
-			streams += 1;
-			reads += 1;
-			planned.push(Planned {
+			ready.push(Planned {
 				source: *source,
 				stream,
 				item: Item::Register(
@@ -668,6 +668,9 @@ where
 				root,
 			});
 		}
+		let mut deferred = ready.split_off(ready.len().min(max_streams as usize / 2));
+		streams += ready.len() as u32;
+		planned.extend(ready);
 
 		let channels: Vec<_> = view
 			.sources
@@ -710,6 +713,9 @@ where
 				root,
 			});
 		}
+
+		deferred.truncate(max_streams.saturating_sub(streams) as usize);
+		planned.extend(deferred);
 		planned
 	}
 
