@@ -15,10 +15,10 @@
 // You should have received a copy of the GNU General Public License
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
-//! The requester side of `/spec-msg/fetch/1`. Responses are verified under the named root.
+//! The requester side of the fetch protocol. Responses are verified under the named root.
 //! Some refusals are expected, so no peer is penalized.
 
-use crate::{protocol::PROTOCOL_NAME, LOG_TARGET};
+use crate::LOG_TARGET;
 use codec::{DecodeLimit, Encode};
 use cumulus_primitives_core::ParaId;
 use cumulus_primitives_spec_messaging::{
@@ -79,6 +79,7 @@ impl<T: Transport + ?Sized> Transport for Rotating<T> {
 /// [`Transport`] over the node's network, to a static set of peers per source.
 pub struct NetworkTransport {
 	network: Arc<dyn NetworkRequest + Send + Sync>,
+	protocol: ProtocolName,
 	peers: BTreeMap<ParaId, Vec<PeerId>>,
 }
 
@@ -87,9 +88,10 @@ impl NetworkTransport {
 	/// them, for example as reserved peers.
 	pub fn new(
 		network: Arc<dyn NetworkRequest + Send + Sync>,
+		protocol: ProtocolName,
 		peers: BTreeMap<ParaId, Vec<PeerId>>,
 	) -> Self {
-		Self { network, peers }
+		Self { network, protocol, peers }
 	}
 }
 
@@ -101,13 +103,7 @@ impl Transport for NetworkTransport {
 
 	async fn request(&self, peer: PeerId, request: Vec<u8>) -> Result<Vec<u8>, String> {
 		self.network
-			.request(
-				peer,
-				ProtocolName::from(PROTOCOL_NAME),
-				request,
-				None,
-				IfDisconnected::TryConnect,
-			)
+			.request(peer, self.protocol.clone(), request, None, IfDisconnected::TryConnect)
 			.await
 			.map(|(response, _)| response)
 			.map_err(|e| e.to_string())
