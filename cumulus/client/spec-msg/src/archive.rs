@@ -578,7 +578,7 @@ where
 		let floors = self.load::<Floors>(&floors_key(stream)).ok()??;
 		let target = match stream {
 			StreamId::Channel { .. } => floors.retained_from,
-			_ => count.saturating_sub(1),
+			StreamId::Ack { .. } => count.saturating_sub(1),
 		};
 		Some(target..floors.payload)
 	}
@@ -957,7 +957,7 @@ where
 				},
 				// The head under the oldest kept root stays servable, with the frontier before it,
 				// and so does every leaf a kept block sent.
-				_ => {
+				StreamId::Ack { .. } => {
 					let head = count(&kept).saturating_sub(1);
 					if oldest_boundary.state_at == Some(oldest_hash) {
 						count(&before).min(head)
