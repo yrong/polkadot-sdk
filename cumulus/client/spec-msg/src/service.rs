@@ -633,7 +633,6 @@ mod tests {
 					OutChannelId { recipient: stalled(), domain: 0, num: 0 },
 					MessagePosition(0),
 				)]),
-				events: BTreeMap::new(),
 			};
 			let chains = Arc::new(TestChains {
 				view: ChainView::new(consumed),

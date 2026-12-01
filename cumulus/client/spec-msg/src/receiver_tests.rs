@@ -182,7 +182,6 @@ impl Chain {
 		ChainView::new(ConsumedStreams {
 			channels: BTreeMap::from([(in_id(0), self.frontier.clone())]),
 			registers: BTreeMap::from([(out_id(), MessagePosition(self.cursor()))]),
-			events: BTreeMap::new(),
 		})
 	}
 
@@ -274,7 +273,6 @@ fn lanes(n: u16, registers: bool) -> SourceWants {
 	SourceWants {
 		channels: (0..n).map(|num| (in_id(num), MmrFrontier::new())).collect(),
 		registers: registers.then(|| (out_id(), MessagePosition(0))).into_iter().collect(),
-		..Default::default()
 	}
 }
 
