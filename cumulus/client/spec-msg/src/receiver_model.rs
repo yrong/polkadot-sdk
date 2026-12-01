@@ -167,7 +167,6 @@ impl Chain {
 		ChainView::new(ConsumedStreams {
 			channels: BTreeMap::from([(in_id(), self.frontier.clone())]),
 			registers: BTreeMap::from([(out_id(), MessagePosition(self.cursor()))]),
-			events: BTreeMap::new(),
 		})
 	}
 
