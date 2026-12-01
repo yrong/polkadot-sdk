@@ -64,15 +64,10 @@ where
 	if !api.has_api::<dyn SpecMsgApi<Block>>(at).ok()? {
 		return None;
 	}
-	let consumed = api
-		.consumed_streams(at)
+	api.consumed_streams(at)
 		.map_err(|e| log::warn!(target: LOG_TARGET, "consumed_streams at {at:?} failed: {e}"))
-		.ok()?;
-	let max_touched = api
-		.max_touched_streams(at)
-		.map_err(|e| log::warn!(target: LOG_TARGET, "max_touched_streams at {at:?} failed: {e}"))
-		.ok()?;
-	Some(ChainView::new(consumed, max_touched))
+		.ok()
+		.map(ChainView::new)
 }
 
 /// The consumption record of block `at`; empty if its runtime has no `SpecMsgApi`.
@@ -641,7 +636,7 @@ mod tests {
 				events: BTreeMap::new(),
 			};
 			let chains = Arc::new(TestChains {
-				view: ChainView::new(consumed, 16),
+				view: ChainView::new(consumed),
 				view_override: Mutex::new(None),
 				roots: Mutex::new(BTreeMap::new()),
 				failing: AtomicBool::new(false),

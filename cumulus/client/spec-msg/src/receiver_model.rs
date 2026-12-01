@@ -164,14 +164,11 @@ impl Chain {
 	}
 
 	fn view(&self) -> ChainView {
-		ChainView::new(
-			ConsumedStreams {
-				channels: BTreeMap::from([(in_id(), self.frontier.clone())]),
-				registers: BTreeMap::from([(out_id(), MessagePosition(self.cursor()))]),
-				events: BTreeMap::new(),
-			},
-			16,
-		)
+		ChainView::new(ConsumedStreams {
+			channels: BTreeMap::from([(in_id(), self.frontier.clone())]),
+			registers: BTreeMap::from([(out_id(), MessagePosition(self.cursor()))]),
+			events: BTreeMap::new(),
+		})
 	}
 
 	/// Enact `data` as `enact_messages` does: the chain after it, and the block's record.
