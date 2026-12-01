@@ -165,7 +165,7 @@ fn unfinalized_forks_and_repeated_or_skipped_notifications_do_not_inflate_delive
 }
 
 #[test]
-fn restart_establishes_one_baseline_for_sends_and_confirmations() {
+fn restart_restores_backlog_without_counting_old_sends_or_confirmations() {
 	let store = Arc::new(MemoryStore::default());
 	let a = channel(2001);
 	let mut model = Model::default();
@@ -180,22 +180,33 @@ fn restart_establishes_one_baseline_for_sends_and_confirmations() {
 	let (registry, metrics) = metrics();
 	let mut restarted = TestArchive::open(store).with_metrics(metrics);
 	no_delivery(&registry);
-	restarted.retain_at(1, None, 0, 200).expect("finalized block is archived; qed");
-	delivery(&registry, 0, 0, 0);
+	// A stalled sender may never send again: its old backlog must remain visible on its own.
+	for now in [200, 205] {
+		restarted.retain_at(1, None, 0, now).expect("finalized block is archived; qed");
+		delivery(&registry, 0, 0, 1);
+	}
 	assert_eq!(
 		sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]),
-		Some(0.0),
+		Some(200.0),
 	);
 	import(&mut restarted, &mut model, 2, vec![(a, vec![data(3), data(4)])]);
+	restarted
+		.retain_at(2, Some(&BTreeMap::from([(a, 1)])), 0, 210)
+		.expect("finalized block is archived; qed");
+	delivery(&registry, 2, 0, 3);
 	restarted
 		.retain(2, Some(&BTreeMap::from([(a, 3)])), 0)
 		.expect("retention succeeds; qed");
 	// The old pending message is excluded from both counters, even when confirmed now.
 	delivery(&registry, 2, 1, 1);
+	assert_eq!(
+		sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]),
+		Some(210.0),
+	);
 }
 
 #[test]
-fn seeded_history_and_later_backfill_do_not_enter_the_delivery_cohort() {
+fn confirmed_seeded_history_does_not_require_backfill_for_pending_gauges() {
 	let (registry, metrics) = metrics();
 	let a = channel(2001);
 	let old = vec![data(1), data(2)];
@@ -206,6 +217,9 @@ fn seeded_history_and_later_backfill_do_not_enter_the_delivery_cohort() {
 		.seed(10, 9, 10, 0, vec![(a, frontier_at(&old, old.len()))], None, None)
 		.expect("valid peaks seed an empty archive; qed");
 	archive.retain_at(10, None, 0, 100).expect("finalized block is archived; qed");
+	for metric in ["messages_pending", "oldest_pending_timestamp_seconds"] {
+		assert_eq!(sample(&registry, metric, &[("recipient", "2001")]), None);
+	}
 	import(&mut archive, &mut model, 11, vec![(a, vec![data(3)])]);
 	archive
 		.retain_at(11, Some(&BTreeMap::from([(a, 2)])), 0, 110)
@@ -220,8 +234,77 @@ fn seeded_history_and_later_backfill_do_not_enter_the_delivery_cohort() {
 }
 
 #[test]
+fn backfilled_startup_backlog_updates_gauges_but_not_counters() {
+	let (registry, metrics) = metrics();
+	let a = channel(2001);
+	let b = StreamId::Channel { recipient: 2001.into(), domain: 0, num: 1 };
+	let c = channel(2002);
+	let old = vec![data(1), data(2)];
+	let mut model = Model::default();
+	model.send(&[(a, old.clone())]);
+	let mut archive = TestArchive::open(Arc::new(MemoryStore::default())).with_metrics(metrics);
+	archive
+		.seed(10, 9, 10, 0, vec![(a, frontier_at(&old, old.len()))], None, None)
+		.expect("valid peaks seed an empty archive; qed");
+	archive.retain_at(10, None, 0, 100).expect("finalized block is archived; qed");
+	import(
+		&mut archive,
+		&mut model,
+		11,
+		vec![(a, vec![data(3)]), (b, vec![data(4)]), (c, vec![data(5)])],
+	);
+	archive
+		.retain_at(11, Some(&BTreeMap::from([(a, 1)])), 0, 110)
+		.expect("finalized block is archived; qed");
+	assert_eq!(sample(&registry, "messages_sent_total", &[("recipient", "2001")]), Some(2.0));
+	assert_eq!(sample(&registry, "messages_confirmed_total", &[("recipient", "2001")]), Some(0.0));
+	// One channel's unknown backlog hides the recipient's aggregate, but not other recipients.
+	for metric in ["messages_pending", "oldest_pending_timestamp_seconds"] {
+		assert_eq!(sample(&registry, metric, &[("recipient", "2001")]), None);
+	}
+	assert_eq!(sample(&registry, "messages_pending", &[("recipient", "2002")]), Some(1.0));
+	archive
+		.backfill(a, 1, &frontier_at(&old, 1), &old[1..])
+		.expect("backfill reproduces the seed's peaks; qed");
+	for now in [120, 130] {
+		archive
+			.retain_at(11, Some(&BTreeMap::from([(a, 1)])), 0, now)
+			.expect("finalized block is archived; qed");
+		delivery(&registry, 2, 0, 3);
+	}
+	assert_eq!(
+		sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]),
+		Some(100.0),
+	);
+	archive
+		.retain(11, Some(&BTreeMap::from([(a, 3), (b, 1), (c, 1)])), 0)
+		.expect("retention succeeds; qed");
+	delivery(&registry, 2, 2, 0);
+}
+
+#[test]
+fn unknown_variants_are_ignored_in_startup_backlog_and_new_sends() {
+	for unknown in [vec![2], vec![0xff, 1, 2]] {
+		let (registry, metrics) = metrics();
+		let stream = channel(2001);
+		let mut archive = TestArchive::open(Arc::new(MemoryStore::default())).with_metrics(metrics);
+		let mut model = Model::default();
+		import(&mut archive, &mut model, 1, vec![(stream, vec![unknown.clone(), data(1)])]);
+		archive.retain_at(1, None, 0, 100).expect("finalized block is archived; qed");
+		delivery(&registry, 0, 0, 1);
+		import(&mut archive, &mut model, 2, vec![(stream, vec![data(2), unknown, data(3)])]);
+		archive.retain_at(2, None, 0, 110).expect("finalized block is archived; qed");
+		delivery(&registry, 2, 0, 3);
+		archive
+			.retain(2, Some(&BTreeMap::from([(stream, 5)])), 0)
+			.expect("retention succeeds; qed");
+		delivery(&registry, 2, 2, 0);
+	}
+}
+
+#[test]
 fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metrics() {
-	for payload in [None, Some(vec![0xff])] {
+	for payload in [None, Some(vec![]), Some(vec![0]), Some(vec![0, 0, 1]), Some(vec![1, 0])] {
 		let (registry, instrumentation) = metrics();
 		let mut tracker =
 			instrumentation.delivery().expect("registered metrics enable delivery; qed");
@@ -233,41 +316,61 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 			fetch.finish("success");
 		};
 		no_delivery(&registry);
-		tracker.observe([], &BTreeMap::new(), 0, |_, _| None);
-		tracker.observe([(a, 2), (b, 1)], &BTreeMap::from([(a, 1)]), 100, |_, _| Some(data(1)));
+		tracker.observe([], &BTreeMap::new(), 0, |_| Some(0), |_, _| None);
+		tracker.observe(
+			[(a, 2), (b, 1)],
+			&BTreeMap::from([(a, 1)]),
+			100,
+			|_| Some(0),
+			|_, _| Some(data(1)),
+		);
 		delivery(&registry, 2, 1, 1);
 		assert_eq!(sample(&registry, "messages_pending", &[("recipient", "2002")]), Some(1.0));
 		record_fetch();
 
 		// A failure on the second recipient must also withdraw the first recipient's statistics,
 		// including any counters already updated during this observation.
-		tracker.observe([(a, 3), (b, 2)], &BTreeMap::from([(a, 2)]), 110, |stream, _| {
-			if *stream == b {
-				payload.clone()
-			} else {
-				Some(data(1))
-			}
-		});
+		tracker.observe(
+			[(a, 3), (b, 2)],
+			&BTreeMap::from([(a, 2)]),
+			110,
+			|_| Some(0),
+			|stream, _| if *stream == b { payload.clone() } else { Some(data(1)) },
+		);
 		no_delivery(&registry);
-		tracker.observe([(a, 4), (b, 3), (c, 1)], &BTreeMap::new(), 120, |_, _| {
-			panic!("withdrawn delivery tracking must not read further payloads")
-		});
+		tracker.observe(
+			[(a, 4), (b, 3), (c, 1)],
+			&BTreeMap::new(),
+			120,
+			|_| Some(0),
+			|_, _| panic!("withdrawn delivery tracking must not read further payloads"),
+		);
 		no_delivery(&registry);
 		record_fetch();
 		for metric in ["fetch_requests_total", "fetch_attempts_total"] {
 			assert_eq!(fetch_sample(&registry, metric, "proof", "success"), Some(2.0));
 		}
 
-		// A restarted process can establish a fresh baseline and count new traffic again.
+		// A restarted process with readable history restores the backlog and counts new traffic.
 		let (restarted_registry, restarted_metrics) = metrics();
 		let mut restarted =
 			restarted_metrics.delivery().expect("registered metrics enable delivery; qed");
 		no_delivery(&restarted_registry);
-		restarted.observe([(a, 4), (b, 3), (c, 1)], &BTreeMap::new(), 130, |_, _| {
-			panic!("establishing a baseline must not read historical payloads")
-		});
-		delivery(&restarted_registry, 0, 0, 0);
-		restarted.observe([(a, 5)], &BTreeMap::from([(a, 5)]), 140, |_, _| Some(data(2)));
+		restarted.observe(
+			[(a, 4), (b, 3), (c, 1)],
+			&BTreeMap::new(),
+			130,
+			|_| Some(0),
+			|_, _| Some(data(1)),
+		);
+		delivery(&restarted_registry, 0, 0, 4);
+		restarted.observe(
+			[(a, 5)],
+			&BTreeMap::from([(a, 5)]),
+			140,
+			|_| Some(0),
+			|_, _| Some(data(2)),
+		);
 		delivery(&restarted_registry, 1, 1, 0);
 	}
 }
@@ -281,7 +384,7 @@ fn withdrawn_delivery_metrics_do_not_prevent_retention() {
 	import(&mut archive, &mut model, 1, vec![(stream, vec![data(1)])]);
 	archive.retain(1, Some(&BTreeMap::new()), 0).expect("retention succeeds; qed");
 	delivery(&registry, 1, 0, 1);
-	for (hash, payload) in [(2, vec![0xff]), (3, data(2))] {
+	for (hash, payload) in [(2, vec![0]), (3, data(2))] {
 		import(&mut archive, &mut model, hash, vec![(stream, vec![payload])]);
 		archive
 			.retain(hash, Some(&BTreeMap::from([(stream, hash)])), 0)

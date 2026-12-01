@@ -4,7 +4,9 @@
 
 //! Speculative messaging Prometheus metrics, prefixed with `parachain_spec_msg_`.
 //!
-//! Delivery metrics are absent before initialization or, after incomplete history, until restart.
+//! Counters start at the first finalized snapshot. Pending gauges include retained startup backlog;
+//! age starts when this process observes it. Gauges await historical backfill when needed.
+//! Missing payloads or malformed known variants withdraw delivery metrics until restart.
 //!
 //! Confirmation percentage per node and recipient, excluding idle traffic.
 //! Use totals: confirmation rates can exceed send rates while draining backlog.
@@ -72,7 +74,7 @@ impl Metrics {
 				CounterVec::new(
 					Opts::new(
 						"parachain_spec_msg_messages_confirmed_total",
-						"Observed Data messages covered by a finalized receiver watermark.",
+						"Data sends counted by this process and covered by a finalized receiver watermark.",
 					),
 					&["recipient"],
 				)?,
@@ -82,7 +84,7 @@ impl Metrics {
 				GaugeVec::new(
 					Opts::new(
 						"parachain_spec_msg_messages_pending",
-						"Observed finalized Data messages awaiting a receiver confirmation.",
+						"Finalized Data awaiting receiver confirmation, including retained startup backlog.",
 					),
 					&["recipient"],
 				)?,
@@ -92,7 +94,7 @@ impl Metrics {
 				GaugeVec::new(
 					Opts::new(
 						"parachain_spec_msg_oldest_pending_timestamp_seconds",
-						"Unix time the oldest pending Data message was observed finalized; zero if none.",
+						"Unix time the oldest pending Data was observed in this process; zero if none.",
 					),
 					&["recipient"],
 				)?,
@@ -125,7 +127,7 @@ impl Metrics {
 		self.0.as_ref().map(|metrics| DeliveryMetrics {
 			metrics: metrics.clone(),
 			channels: Some(BTreeMap::new()),
-			initialized: false,
+			baseline_at: None,
 		})
 	}
 
@@ -225,10 +227,72 @@ impl Drop for FetchMetrics<'_> {
 
 #[derive(Default)]
 struct ChannelDelivery {
+	/// Positions before this baseline enter the pending gauges but neither counter.
+	baseline: u64,
 	/// The next finalized position to inspect. Set to the existing count at startup.
 	next: u64,
+	/// The retained backlog before the baseline has not yet been read or confirmed.
+	history_pending: bool,
 	/// Only Data positions, with the Unix time they were first observed finalized.
 	pending: VecDeque<(u64, u64)>,
+}
+
+impl ChannelDelivery {
+	/// Update a channel and return new sends and confirmations, or the unreadable position.
+	fn observe(
+		&mut self,
+		count: u64,
+		up_to: u64,
+		now: u64,
+		baseline_at: u64,
+		retained_from: impl FnOnce() -> Option<u64>,
+		payload: impl Fn(u64) -> Option<Vec<u8>>,
+	) -> Result<(u64, u64), u64> {
+		let data_at =
+			|position| payload(position).and_then(|bytes| is_data(&bytes)).ok_or(position);
+		let mut sent = 0;
+		for position in self.next..count {
+			if data_at(position)? {
+				self.pending.push_back((position, now));
+				sent += 1;
+			}
+		}
+		self.next = self.next.max(count);
+
+		if self.history_pending {
+			if up_to >= self.baseline {
+				self.history_pending = false;
+			} else if let Some(floor) = retained_from() {
+				// Prepend the startup backlog, including when a seeded archive fills it later.
+				// Its age is bounded by when this process first observed the finalized snapshot.
+				for position in (floor.max(up_to)..self.baseline).rev() {
+					if data_at(position)? {
+						self.pending.push_front((position, baseline_at));
+					}
+				}
+				self.history_pending = false;
+			}
+		}
+
+		let mut confirmed = 0;
+		while let Some(&(position, _)) =
+			self.pending.front().filter(|(position, _)| *position < up_to)
+		{
+			self.pending.pop_front();
+			confirmed += u64::from(position >= self.baseline);
+		}
+		Ok((sent, confirmed))
+	}
+}
+
+/// Unknown variant tags may come from a newer runtime. Malformed known variants remain errors.
+fn is_data(bytes: &[u8]) -> Option<bool> {
+	match ChannelMessage::decode_all(&mut &bytes[..]) {
+		Ok(message) => Some(matches!(message, ChannelMessage::Data(_))),
+		// The known envelope uses 0 for Data and 1 for Close.
+		Err(_) if bytes.first().is_some_and(|tag| *tag > 1) => Some(false),
+		Err(_) => None,
+	}
 }
 
 /// Kept with the archive so payloads are classified before retention deletes them. Only pending
@@ -237,7 +301,7 @@ pub(crate) struct DeliveryMetrics {
 	metrics: Arc<Inner>,
 	/// None after incomplete history: withdrawn series must stay absent until restart.
 	channels: Option<BTreeMap<StreamId, ChannelDelivery>>,
-	initialized: bool,
+	baseline_at: Option<u64>,
 }
 
 impl DeliveryMetrics {
@@ -250,70 +314,77 @@ impl DeliveryMetrics {
 		counts: impl IntoIterator<Item = (StreamId, u64)>,
 		watermarks: &BTreeMap<StreamId, u64>,
 		now: u64,
+		retained_from: impl Fn(&StreamId) -> Option<u64>,
 		payload: impl Fn(&StreamId, u64) -> Option<Vec<u8>>,
 	) {
 		let Some(channels) = &mut self.channels else { return };
+		let baseline_at = self.baseline_at.unwrap_or(now);
 		for (stream, count) in counts {
 			let StreamId::Channel { recipient, .. } = stream else { continue };
 			let recipient = recipient.to_string();
 			let labels = [recipient.as_str()];
-			let channel = channels.entry(stream).or_default();
-			let mut sent = 0;
-			if self.initialized {
-				for position in channel.next..count {
-					let message = payload(&stream, position)
-						.and_then(|bytes| ChannelMessage::decode_all(&mut &bytes[..]).ok());
-					match message {
-						Some(ChannelMessage::Data(_)) => {
-							channel.pending.push_back((position, now));
-							sent += 1;
-						},
-						Some(_) => {},
-						None => {
-							// Withdraw every delivery series; partial counts must not look
-							// trustworthy. Metrics never prevent pruning, and fetch metrics remain
-							// available.
-							self.metrics.sent.reset();
-							self.metrics.confirmed.reset();
-							self.metrics.pending.reset();
-							self.metrics.oldest_pending.reset();
-							self.channels = None;
-							log::warn!(
-								target: LOG_TARGET,
-								"Delivery metrics withdrawn until restart: unavailable channel message at \
-								 {stream:?} position {position}",
-							);
-							return;
-						},
-					}
+			let channel = channels.entry(stream).or_insert_with(|| {
+				let baseline = if self.baseline_at.is_none() { count } else { 0 };
+				ChannelDelivery {
+					baseline,
+					next: baseline,
+					history_pending: baseline > 0,
+					..Default::default()
 				}
-			}
-			channel.next = channel.next.max(count);
-			self.metrics.sent.with_label_values(&labels).inc_by(sent);
-
+			});
 			let up_to = watermarks.get(&stream).copied().unwrap_or(0).min(count);
-			let mut confirmed = 0;
-			while channel.pending.front().is_some_and(|(position, _)| *position < up_to) {
-				channel.pending.pop_front();
-				confirmed += 1;
-			}
+			let (sent, confirmed) = match channel.observe(
+				count,
+				up_to,
+				now,
+				baseline_at,
+				|| retained_from(&stream),
+				|position| payload(&stream, position),
+			) {
+				Ok(counts) => counts,
+				Err(position) => {
+					// Metrics never prevent pruning; withhold partial delivery statistics.
+					self.metrics.sent.reset();
+					self.metrics.confirmed.reset();
+					self.metrics.pending.reset();
+					self.metrics.oldest_pending.reset();
+					self.channels = None;
+					log::warn!(
+						target: LOG_TARGET,
+						"Delivery metrics withdrawn until restart: missing payload or malformed known \
+						 variant at {stream:?} position {position}",
+					);
+					return;
+				},
+			};
+			self.metrics.sent.with_label_values(&labels).inc_by(sent);
 			self.metrics.confirmed.with_label_values(&labels).inc_by(confirmed);
 		}
-		self.initialized = true;
+		self.baseline_at = Some(baseline_at);
 
 		// Several channels may share one recipient. Export their aggregate, including zeros when
 		// the last pending message is confirmed.
-		let mut recipients = BTreeMap::<ParaId, (u64, Option<u64>)>::new();
+		let mut recipients = BTreeMap::<ParaId, Option<(u64, Option<u64>)>>::new();
 		for (stream, channel) in channels {
 			let StreamId::Channel { recipient, .. } = stream else { continue };
-			let (pending, oldest) = recipients.entry(*recipient).or_default();
+			let totals = recipients.entry(*recipient).or_insert(Some((0, None)));
+			if channel.history_pending {
+				*totals = None;
+			}
+			let Some((pending, oldest)) = totals else { continue };
 			*pending += channel.pending.len() as u64;
 			if let Some((_, timestamp)) = channel.pending.front() {
 				*oldest = Some(oldest.map_or(*timestamp, |old| old.min(*timestamp)));
 			}
 		}
-		for (recipient, (pending, oldest)) in recipients {
+		for (recipient, totals) in recipients {
 			let label = recipient.to_string();
+			let Some((pending, oldest)) = totals else {
+				// A seeded channel's unseen backlog must not look like an empty queue.
+				let _ = self.metrics.pending.remove_label_values(&[&label]);
+				let _ = self.metrics.oldest_pending.remove_label_values(&[&label]);
+				continue;
+			};
 			self.metrics.pending.with_label_values(&[&label]).set(pending);
 			self.metrics
 				.oldest_pending

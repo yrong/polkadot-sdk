@@ -135,6 +135,15 @@ struct Floors {
 	node: u64,
 }
 
+impl Floors {
+	fn read(store: &impl ArchiveStore, stream: &StreamId) -> Self {
+		store
+			.get(&floors_key(stream))
+			.and_then(|v| Self::decode(&mut &v[..]).ok())
+			.unwrap_or_default()
+	}
+}
+
 fn key(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
 	let mut key = PREFIX.to_vec();
 	key.push(kind);
@@ -335,7 +344,8 @@ where
 	}
 
 	/// Enable delivery accounting. Its baseline is the first finalized state observed after
-	/// this call; earlier sends and their confirmations are excluded together.
+	/// this call; earlier sends and their confirmations are excluded from the counters together.
+	/// Pending gauges also include the retained backlog from before the baseline.
 	pub fn with_metrics(mut self, metrics: Metrics) -> Self {
 		self.delivery = metrics.delivery();
 		self
@@ -388,10 +398,7 @@ where
 	}
 
 	fn floors(&self, stream: &StreamId) -> Floors {
-		self.store
-			.get(&floors_key(stream))
-			.and_then(|v| Floors::decode(&mut &v[..]).ok())
-			.unwrap_or_default()
+		Floors::read(&self.store, stream)
 	}
 
 	/// The stream states after `hash`. `None` if `hash` is not archived; empty for a block before
@@ -744,7 +751,11 @@ where
 
 	/// The seeded streams not yet backfilled or found complete.
 	pub(crate) fn backfill_pending(&self) -> BTreeSet<StreamId> {
-		self.store
+		Self::pending_in(&self.store)
+	}
+
+	fn pending_in(store: &S) -> BTreeSet<StreamId> {
+		store
 			.get(&backfill_key())
 			.and_then(|v| BTreeSet::decode(&mut &v[..]).ok())
 			.unwrap_or_default()
@@ -1180,12 +1191,19 @@ where
 		};
 		let at_finalized = self.state_at(&finalized).ok_or(ArchiveError::UnknownBlock)?;
 		if let Some(delivery) = &mut self.delivery {
+			let backfill = Self::pending_in(&self.store);
 			let empty = BTreeMap::new();
 			let watermarks = watermarks.unwrap_or(&empty);
 			delivery.observe(
 				at_finalized.iter().map(|(stream, state)| (*stream, state.leaf_count)),
 				watermarks,
 				now,
+				|stream| {
+					let floor = Floors::read(&self.store, stream).payload;
+					(!backfill.contains(stream) ||
+						watermarks.get(stream).is_some_and(|up_to| *up_to >= floor))
+					.then_some(floor)
+				},
 				|stream, position| self.store.get(&payload_key(stream, position)),
 			);
 		}
