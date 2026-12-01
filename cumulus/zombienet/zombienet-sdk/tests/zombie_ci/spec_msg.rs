@@ -617,7 +617,7 @@ async fn spec_msg_delivers_across_collator_restarts() -> Result<(), anyhow::Erro
 		.map_err(|_| anyhow!("collator restart test exceeded ten minutes"))?
 }
 
-/// Penpal's `MaxMsgLen`: the largest leaf a channel carries.
+/// Penpal's `MaxEncodedLeafSize`: the largest leaf a channel carries.
 const MAX_LEAF: usize = 102_400;
 /// The remark length that makes [`send_large_xcm_to`]'s leaf exactly `MAX_LEAF` bytes: the `Data`
 /// envelope (5 bytes), the versioned XCM around the `Transact` (10), the remark call (5), and the
