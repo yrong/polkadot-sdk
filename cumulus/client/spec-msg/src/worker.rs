@@ -546,7 +546,6 @@ mod tests {
 				})
 			}
 			fn consumed_streams() -> ConsumedStreams { unreachable!() }
-			fn max_touched_streams() -> u32 { unreachable!() }
 			fn consumption_record() -> ConsumptionRecord { unreachable!() }
 		}
 	}

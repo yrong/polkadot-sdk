@@ -69,9 +69,7 @@ pub const MAX_BUFFERED_BYTES: u64 = 8 * 1024 * 1024;
 /// How long building the inherent waits for a missing binding before it drops the item.
 pub const INHERENT_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Per-block consumption limits. `enact_messages` is a mandatory inherent, so its cost must fit the
-/// block whatever arrived. `max_streams` is clamped to the runtime's `max_touched_streams()`
-/// ([`ChainView::max_touched_streams`]): an inherent over it fails the block.
+/// Limits what the collator offers per block. The runtime trims the offer to its own limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
 	/// Streams touched per block: channel items and register reads.
@@ -107,14 +105,11 @@ pub struct SourceWants {
 pub struct ChainView {
 	/// What is consumed from each source.
 	pub sources: BTreeMap<ParaId, SourceWants>,
-	/// The runtime's cap on streams touched per block (`max_touched_streams()`).
-	pub max_touched_streams: u32,
 }
 
 impl ChainView {
-	/// The view from `consumed_streams()` and `max_touched_streams()`: channels and broadcasts
-	/// are grouped by their sender, registers by their recipient.
-	pub fn new(consumed: ConsumedStreams, max_touched_streams: u32) -> Self {
+	/// Group channels and broadcasts by sender and registers by recipient.
+	pub fn new(consumed: ConsumedStreams) -> Self {
 		let mut sources: BTreeMap<ParaId, SourceWants> = BTreeMap::new();
 		for (id, frontier) in consumed.channels {
 			sources.entry(id.sender).or_default().channels.insert(id, frontier);
@@ -125,7 +120,7 @@ impl ChainView {
 		for (id, cursor) in consumed.events {
 			sources.entry(id.sender).or_default().events.insert(id, cursor);
 		}
-		Self { sources, max_touched_streams }
+		Self { sources }
 	}
 }
 
@@ -614,7 +609,6 @@ where
 		bundle: &BTreeMap<(ParaId, StreamId), MmrFrontier>,
 	) -> Vec<Planned> {
 		let Budget { max_streams, max_reads, max_payloads, max_bytes } = self.budget;
-		let max_streams = max_streams.min(view.max_touched_streams);
 		let (mut streams, mut payloads, mut bytes) = (0u32, 0u32, 0u64);
 		let mut planned = Vec::new();
 		let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
