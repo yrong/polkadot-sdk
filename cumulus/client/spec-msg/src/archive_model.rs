@@ -88,8 +88,8 @@ fn streams() -> [StreamId; 6] {
 		StreamId::Channel { recipient: 3000.into(), domain: 1, num: 2 },
 		ack(2000),
 		ack(3000),
-		StreamId::Broadcast { domain: 0, subdomain: 0, num: 0 },
-		StreamId::Broadcast { domain: 5, subdomain: 1, num: 7 },
+		ack(4000),
+		StreamId::Ack { recipient: 2000.into(), domain: 1, num: 7 },
 	]
 }
 
@@ -640,7 +640,6 @@ fn generate(sim: &Sim, rng: &mut Rng, uniq: &mut u32, profile: &Profile) -> Op {
 			let most = match stream {
 				StreamId::Channel { .. } => 3,
 				StreamId::Ack { .. } => 2,
-				_ => 4,
 			};
 			let payloads = (0..rng.range(1, most))
 				.map(|_| {
