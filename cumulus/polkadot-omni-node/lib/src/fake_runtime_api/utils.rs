@@ -299,10 +299,6 @@ macro_rules! impl_node_runtime_apis {
 					unimplemented!()
 				}
 
-				fn max_touched_streams() -> u32 {
-					unimplemented!()
-				}
-
 				fn consumption_record() -> cumulus_primitives_spec_messaging::ConsumptionRecord {
 					unimplemented!()
 				}
