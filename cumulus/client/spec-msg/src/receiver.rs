@@ -31,11 +31,11 @@ use crate::{
 use codec::DecodeAll;
 use cumulus_primitives_core::ParaId;
 use cumulus_primitives_spec_messaging::{
-	build_requires_entry, leaf_hash, mmr::SpecMerge, BroadcastId, ConsumedStreams,
-	ConsumptionRecord, FetchError, InChannelId, Interval, LiftsBySource, LossyRead,
-	MessagePosition, MessagesRequest, MessagesResponse, MessagingInherentData, MmrExtensionProof,
-	MmrFrontier, MmrRoot, OutChannelId, Register, RequiresLift, SourceStreams, StreamId,
-	StreamProof, StreamsRoot, MAX_SPECULATIVE_MESSAGE_LEN,
+	build_requires_entry, leaf_hash, mmr::SpecMerge, ConsumedStreams, ConsumptionRecord,
+	FetchError, InChannelId, Interval, LiftsBySource, LossyRead, MessagePosition, MessagesRequest,
+	MessagesResponse, MessagingInherentData, MmrExtensionProof, MmrFrontier, MmrRoot, OutChannelId,
+	Register, RequiresLift, SourceStreams, StreamId, StreamProof, StreamsRoot,
+	MAX_SPECULATIVE_MESSAGE_LEN,
 };
 use futures::FutureExt;
 use mmr_lib::{
@@ -96,8 +96,6 @@ pub struct SourceWants {
 	pub channels: BTreeMap<InChannelId, MmrFrontier>,
 	/// Our channels to the source, with the cursor of the register to read from its `Ack` stream.
 	pub registers: BTreeMap<OutChannelId, MessagePosition>,
-	/// The source's broadcasts we follow, with their cursors. Not fetched yet.
-	pub events: BTreeMap<BroadcastId, MessagePosition>,
 }
 
 /// The chain's consumption view at a block, per source.
@@ -108,7 +106,7 @@ pub struct ChainView {
 }
 
 impl ChainView {
-	/// Group channels and broadcasts by sender and registers by recipient.
+	/// Group channels by sender and registers by recipient.
 	pub fn new(consumed: ConsumedStreams) -> Self {
 		let mut sources: BTreeMap<ParaId, SourceWants> = BTreeMap::new();
 		for (id, frontier) in consumed.channels {
@@ -116,9 +114,6 @@ impl ChainView {
 		}
 		for (id, cursor) in consumed.registers {
 			sources.entry(id.recipient).or_default().registers.insert(id, cursor);
-		}
-		for (id, cursor) in consumed.events {
-			sources.entry(id.sender).or_default().events.insert(id, cursor);
 		}
 		Self { sources }
 	}
