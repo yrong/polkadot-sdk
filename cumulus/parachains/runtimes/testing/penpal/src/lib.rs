@@ -296,7 +296,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 
 const RELAY_PARENT_OFFSET: u32 = 1;
 
-/// Blocks per relay block; the collator bundles them into one PoV.
+/// Maximum parachain blocks per relay parent, across all assigned cores.
 const BLOCK_PROCESSING_VELOCITY: u32 = 3;
 
 // Unit = the base number of indivisible units for balances
