@@ -1,8 +1,8 @@
 # Speculative messaging demo
 
 `spec_msg_delivers_xcm_without_hrmp` (`tests/zombie_ci/spec_msg.rs`) sends one XCM between two penpal chains
-(2000 and 2001) over spec-msg, with no HRMP channel. The network boots in about 2 minutes. The channel open, the
-send and the checkpoints take about 1.5 more minutes.
+(2000 and 2001) over spec-msg, with no HRMP channel. Each has two relay cores. The network boots in about 2 minutes.
+The channel open, the send and the checkpoints take about 1.5 more minutes.
 
 ## 1. Build
 
@@ -165,7 +165,7 @@ short check (about 8 minutes). It boots its own network, so it does not use the 
 
 ## Relay forks
 
-`spec_msg_survives_relay_forks -- --nocapture` boots a network where both relay validators claim most slots as
+`spec_msg_survives_relay_forks -- --nocapture` boots a network where the relay validators claim most slots as
 primary, so the relay chain forks at most heights and reorgs revert sender inclusions. It sends XCMs until the
 receiver's newest sender root has gone back at least once and a sender block was reorged away, then checks that the
 receiver consumed the same leaves as the sender sent, in order, and settled them. Coverage usually comes within a
