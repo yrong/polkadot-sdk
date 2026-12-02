@@ -25,12 +25,14 @@ use cumulus_primitives_spec_messaging::{
 	InChannelState, InboundStatus, MmrFrontier, OutChannelId, OutChannelState, RegisterStatus,
 	StreamId, SPMS_ENGINE_ID,
 };
-use cumulus_zombienet_sdk_helpers::{assert_para_throughput, open_hrmp_channel};
+use cumulus_zombienet_sdk_helpers::{assert_para_throughput, assign_cores, open_hrmp_channel};
+use polkadot_primitives::{CandidateReceiptV2, CoreIndex, HeadData};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	future::Future,
 	time::Duration,
 };
+use zombienet_configuration::shared::node::{Buildable, NodeConfigBuilder};
 use zombienet_orchestrator::network::node::LogLineCountOptions;
 use zombienet_sdk::{
 	subxt::{
@@ -45,7 +47,7 @@ use zombienet_sdk::{
 		OnlineClient, PolkadotConfig,
 	},
 	subxt_signer::sr25519::dev,
-	AddCollatorOptions, LocalFileSystem, Network, NetworkConfig, NetworkConfigBuilder,
+	AddCollatorOptions, LocalFileSystem, Network, NetworkConfigBuilder,
 };
 
 const SENDER: u32 = 2000;
@@ -121,11 +123,8 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 			connect(RECEIVER_RPC_PORT).await?,
 		)
 	} else {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::Ordinary,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 		let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 		let sender: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -532,11 +531,8 @@ async fn spec_msg_delivers_across_collator_restarts() -> Result<(), anyhow::Erro
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::Restarts,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Restarts).await?;
 		let source = network.get_node(SENDER_COLLATOR)?;
 		let destination = network.get_node(RECEIVER_COLLATOR)?;
 		let sender: OnlineClient<PolkadotConfig> = source.wait_client().await?;
@@ -1194,11 +1190,7 @@ async fn late_node_serves_history(join: Join) -> Result<(), anyhow::Error> {
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let mut network = initialize_network(build_network_config(
-		(LATE_NODE, LATE_P2P_PORT),
-		NetworkMode::Ordinary,
-	)?)
-	.await?;
+	let mut network = spawn_network((LATE_NODE, LATE_P2P_PORT), NetworkMode::Ordinary).await?;
 	// Both late-node tests bind the same ports: free them before the next one starts.
 	let result = late_node_steps(&mut network, join).await;
 	network.destroy().await?;
@@ -1268,11 +1260,8 @@ async fn spec_msg_prefers_hrmp_when_both_channels_are_open() -> Result<(), anyho
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::Ordinary,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 		let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 		let sender: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1356,11 +1345,8 @@ async fn spec_msg_routes_across_three_parachains() -> Result<(), anyhow::Error> 
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::ThreeParachains,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::ThreeParachains).await?;
 		let a: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 		let b: OnlineClient<PolkadotConfig> =
@@ -1447,11 +1433,8 @@ async fn spec_msg_drains_channels_closed_by_either_peer() -> Result<(), anyhow::
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::Ordinary,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 		let a: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 		let b: OnlineClient<PolkadotConfig> =
@@ -1485,19 +1468,29 @@ async fn spec_msg_drains_channels_closed_by_either_peer() -> Result<(), anyhow::
 			close("close_channel"),
 			close("close_inbound_channel"),
 		]);
-		let reverse = batch_all((0..BATCH).map(|_| send_xcm_to(SENDER)).collect());
+		// Leave time to submit the close when both cores are producing blocks.
+		let count = 8 * MAX_PER_ITEM;
+		let reverse = batch_all((0..count).map(|_| send_xcm_to(SENDER)).collect());
+		let end = reverse_start + count;
 		let mut best = a.blocks().subscribe_best().await?;
-		let reverse_ids = sudo_sent(&b, reverse).await?;
-		anyhow::ensure!(reverse_ids.len() as u64 == BATCH);
-		let end = reverse_start + BATCH;
-		loop {
-			let block =
-				best.next().await.ok_or_else(|| anyhow!("receiver best stream ended"))??;
-			if !settled_watched_ids(&block, &reverse_ids).await?.is_empty() {
-				break;
+		let close_mid_batch = async {
+			while let Some(block) = best.next().await {
+				let states =
+					channel_map_at::<InChannelId, InChannelState>(&a, "InChannels", block?.hash())
+						.await?;
+				if states
+					.get(&at_a)
+					.is_some_and(|s| s.frontier.leaf_count() >= reverse_start + MAX_PER_ITEM)
+				{
+					return submit_sudo(&a, at_sender, true).await;
+				}
 			}
-		}
-		let (close_hash, forward_ids) = submit_sudo(&a, at_sender, true).await?;
+			Err(anyhow!("receiver best stream ended"))
+		};
+		// XCM IDs can change when a best block is reorged. Follow the finalized send.
+		let ((_, reverse_ids), (close_hash, forward_ids)) =
+			tokio::try_join!(submit_sudo(&b, reverse, true), close_mid_batch)?;
+		anyhow::ensure!(reverse_ids.len() as u64 == count);
 		anyhow::ensure!(forward_ids.len() == 1);
 		let states =
 			channel_map_at::<InChannelId, InChannelState>(&a, "InChannels", close_hash).await?;
@@ -1558,11 +1551,8 @@ async fn spec_msg_hrmp_cutover_and_rollback() -> Result<(), anyhow::Error> {
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network = initialize_network(build_network_config(
-			(SENDER_COLLATOR, SENDER_P2P_PORT),
-			NetworkMode::Ordinary,
-		)?)
-		.await?;
+		let network =
+			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 		let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 		let sender: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1630,11 +1620,7 @@ async fn cutover_network(
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network = initialize_network(build_network_config(
-		(SENDER_COLLATOR, SENDER_P2P_PORT),
-		NetworkMode::Restarts,
-	)?)
-	.await?;
+	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Restarts).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1816,7 +1802,7 @@ async fn spec_msg_hrmp_drain_with_sender_backlog() -> Result<(), anyhow::Error> 
 		.map_err(|_| anyhow!("sender backlog during cutover exceeded ten minutes"))?
 }
 
-/// Sender candidates that are backed but never included. Both validators run Malus
+/// Sender candidates that are backed but never included. The validators run Malus
 /// `withhold-availability`: while the gate file holds the sender's included root, they withhold the
 /// chunks of every sender candidate that provides another root. The receiver reads only included
 /// roots, so it consumes nothing from the sender until the gate is removed, and then executes the
@@ -1829,11 +1815,9 @@ async fn spec_msg_waits_for_a_withheld_sender_candidate() -> Result<(), anyhow::
 	);
 	let control = tempfile::tempdir()?;
 	let gate = control.path().join("withhold");
-	let network = initialize_network(build_network_config(
-		(SENDER_COLLATOR, SENDER_P2P_PORT),
-		NetworkMode::Withhold(gate.clone()),
-	)?)
-	.await?;
+	let network =
+		spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Withhold(gate.clone()))
+			.await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -2001,8 +1985,9 @@ async fn spec_msg_waits_for_a_withheld_sender_candidate() -> Result<(), anyhow::
 		);
 		// The relay drops a receiver candidate whose `Requires` it cannot match with a debug line.
 		// Count it only where the target is shown to log.
-		for name in ["alice", "bob"] {
-			let logs = network.get_node(name)?.logs().await?;
+		for validator in network.relaychain().nodes() {
+			let name = validator.name();
+			let logs = validator.logs().await?;
 			anyhow::ensure!(
 				logs.contains("runtime::inclusion-inherent") &&
 					logs.contains("[process_inherent_data]"),
@@ -2190,11 +2175,7 @@ async fn spec_msg_vs_hrmp_latency() -> Result<(), anyhow::Error> {
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 
-	let network = initialize_network(build_network_config(
-		(SENDER_COLLATOR, SENDER_P2P_PORT),
-		NetworkMode::Ordinary,
-	)?)
-	.await?;
+	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -2203,7 +2184,7 @@ async fn spec_msg_vs_hrmp_latency() -> Result<(), anyhow::Error> {
 	assert_para_throughput(
 		&relay,
 		10,
-		[(ParaId::from(SENDER), 5..11), (ParaId::from(RECEIVER), 5..11)],
+		[(ParaId::from(SENDER), 5..21), (ParaId::from(RECEIVER), 5..21)],
 		[],
 	)
 	.await?;
@@ -2340,7 +2321,7 @@ impl ForkLog {
 	}
 }
 
-/// Delivery through relay reorgs. Both relay validators claim most slots as primary, so the relay
+/// Delivery through relay reorgs. The relay validators claim most slots as primary, so the relay
 /// chain forks at most heights and reorgs revert sender inclusions. The sender sends XCMs until
 /// two rarer events have both happened: the receiver's newest sender root went back to an earlier
 /// one, and the sender's chain reorged away a block a relay fork had included. Then the receiver
@@ -2351,11 +2332,8 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network = initialize_network(build_network_config(
-		(SENDER_COLLATOR, SENDER_P2P_PORT),
-		NetworkMode::RelayForks,
-	)?)
-	.await?;
+	let network =
+		spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::RelayForks).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -2583,6 +2561,42 @@ fn has_completed_bundle(blocks: &[BundleBlock], min_consuming: usize) -> bool {
 	})
 }
 
+/// Observe candidates on both cores in the same finalized relay block for each endpoint.
+async fn assert_multicore_inclusions(relay: &OnlineClient<PolkadotConfig>) -> anyhow::Result<()> {
+	let mut blocks = relay.blocks().subscribe_finalized().await?;
+	let mut pending = BTreeSet::from([ParaId::from(SENDER), ParaId::from(RECEIVER)]);
+	let observe = async {
+		while let Some(block) = blocks.next().await {
+			let block = block?;
+			let mut cores = BTreeMap::<_, BTreeSet<CoreIndex>>::new();
+			for event in block.events().await?.iter() {
+				let event = event?;
+				if event.pallet_name() == "ParaInclusion" &&
+					event.variant_name() == "CandidateIncluded"
+				{
+					let (receipt, _, core) =
+						<(CandidateReceiptV2<H256>, HeadData, CoreIndex)>::decode(
+							&mut event.field_bytes(),
+						)?;
+					let para = receipt.descriptor.para_id();
+					let used = cores.entry(para).or_default();
+					used.insert(core);
+					if used.len() == 2 && pending.remove(&para) {
+						log::info!("Relay #{} included {para} on cores {:?}", block.number(), used);
+					}
+				}
+			}
+			if pending.is_empty() {
+				return Ok(());
+			}
+		}
+		Err(anyhow!("finalized relay block subscription ended"))
+	};
+	tokio::time::timeout(Duration::from_secs(240), observe)
+		.await
+		.map_err(|_| anyhow!("no two-core inclusion for {pending:?}"))?
+}
+
 /// The receiver consumes in several blocks of one bundle, whose single `Requires` the relay
 /// must accept. The sender reads the receiver's register at most once per bundle. The receiver
 /// must consume and settle the whole stream.
@@ -2591,16 +2605,15 @@ async fn spec_msg_consumes_across_bundled_blocks() -> Result<(), anyhow::Error> 
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network = initialize_network(build_network_config(
-		(SENDER_COLLATOR, SENDER_P2P_PORT),
-		NetworkMode::Ordinary,
-	)?)
-	.await?;
+	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 	let receiver: OnlineClient<PolkadotConfig> =
 		network.get_node(RECEIVER_COLLATOR)?.wait_client().await?;
 	open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
+
+	let relay = network.get_node("alice")?.wait_client().await?;
+	assert_multicore_inclusions(&relay).await?;
 
 	let consuming = track_bundles(receiver.clone(), SENDER);
 	let reading = track_bundles(sender.clone(), RECEIVER);
@@ -3343,15 +3356,15 @@ enum NetworkMode {
 	RelayForks,
 	Restarts,
 	ThreeParachains,
-	/// Both validators run Malus `withhold-availability` for the sender, gated by this file.
+	/// The validators run Malus `withhold-availability` for the sender, gated by this file.
 	Withhold(std::path::PathBuf),
 }
 
 /// Peers fetch the sender's streams from `sender_node`, which can be a late full node.
-fn build_network_config(
+async fn spawn_network(
 	sender_node: (&str, u16),
 	mode: NetworkMode,
-) -> Result<NetworkConfig, anyhow::Error> {
+) -> Result<Network<LocalFileSystem>, anyhow::Error> {
 	let images = zombienet_sdk::environment::get_images_from_env();
 	let mut nodes = vec![
 		(SENDER, SENDER_COLLATOR, SENDER_P2P_PORT, SENDER_RPC_PORT),
@@ -3369,19 +3382,27 @@ fn build_network_config(
 		]),
 		_ => None,
 	};
+	let mut genesis = serde_json::json!({
+		"configuration": { "config": { "scheduler_params": {
+			"num_cores": 2, "max_validators_per_core": 1
+		} } }
+	});
+	if mode == NetworkMode::RelayForks {
+		genesis["babe"] = serde_json::json!({ "epochConfig": {
+			"c": [99, 100], "allowed_slots": "PrimaryAndSecondaryVRFSlots"
+		} });
+	}
+	let validator = |node: NodeConfigBuilder<Buildable>| match &gate {
+		Some(args) => node
+			.with_command("malus")
+			.with_subcommand("withhold-availability")
+			.with_args(args.clone()),
+		None => node,
+	};
 	let mut network = NetworkConfigBuilder::new().with_relaychain(|r| {
-		let r = r.with_chain("rococo-local");
-		let r = if mode == NetworkMode::RelayForks {
-			r.with_genesis_overrides(serde_json::json!({
-				"babe": { "epochConfig": {
-					"c": [99, 100],
-					"allowed_slots": "PrimaryAndSecondaryVRFSlots",
-				} },
-			}))
-		} else {
-			r
-		};
-		let r = r
+		let mut r = r
+			.with_chain("rococo-local")
+			.with_genesis_overrides(genesis)
 			.with_default_command("polkadot")
 			.with_default_image(images.polkadot.as_str())
 			.with_default_args(vec![
@@ -3389,30 +3410,15 @@ fn build_network_config(
 					.into(),
 			])
 			.with_validator(|node| {
-				let node = node.with_name("alice").with_rpc_port(RELAY_RPC_PORT);
-				match &gate {
-					Some(args) => node
-						.with_command("malus")
-						.with_subcommand("withhold-availability")
-						.with_args(args.clone()),
-					None => node,
-				}
-			})
-			.with_validator(|node| {
-				let node = node.with_name("bob");
-				match &gate {
-					Some(args) => node
-						.with_command("malus")
-						.with_subcommand("withhold-availability")
-						.with_args(args.clone()),
-					None => node,
-				}
+				validator(node.with_name("alice").with_rpc_port(RELAY_RPC_PORT))
 			});
-		if mode == NetworkMode::ThreeParachains {
-			r.with_validator(|node| node.with_name("ferdie"))
-		} else {
-			r
+		for name in ["bob", "validator-2", "validator-3"] {
+			r = r.with_validator(|node| validator(node.with_name(name)));
 		}
+		if mode == NetworkMode::ThreeParachains {
+			r = r.with_validator(|node| validator(node.with_name("ferdie")));
+		}
+		r
 	});
 	for &(id, name, p2p, rpc) in &nodes {
 		let mut args = vec![
@@ -3442,7 +3448,7 @@ fn build_network_config(
 				.with_collator(|n| n.with_name(name).with_p2p_port(p2p).with_rpc_port(rpc))
 		});
 	}
-	network
+	let config = network
 		.with_global_settings(|settings| {
 			let settings = settings.with_tear_down_on_failure(mode != NetworkMode::Restarts);
 			match std::env::var("ZOMBIENET_SDK_BASE_DIR") {
@@ -3454,5 +3460,11 @@ fn build_network_config(
 		.map_err(|e| {
 			let errs = e.into_iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" ");
 			anyhow!("config errs: {errs}")
-		})
+		})?;
+	let network = initialize_network(config).await?;
+	let relay = network.get_node("alice")?.wait_client().await?;
+	// Each registered parachain already has a dedicated core after the two extra genesis cores.
+	assign_cores(&relay, SENDER, vec![0]).await?;
+	assign_cores(&relay, RECEIVER, vec![1]).await?;
+	Ok(network)
 }
