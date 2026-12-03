@@ -22,8 +22,8 @@ use cumulus_primitives_core::{
 };
 use cumulus_primitives_spec_messaging::{
 	leaf_hash, streams_root::streams_root, ChannelMessage, ConsumptionRecord, InChannelId,
-	InChannelState, InboundStatus, MmrFrontier, OutChannelId, OutChannelState, RegisterStatus,
-	StreamId, SPMS_ENGINE_ID,
+	InChannelState, InboundQueueId, InboundStatus, MmrFrontier, OutChannelId, OutChannelState,
+	RegisterStatus, StreamId, SPMS_ENGINE_ID,
 };
 use cumulus_zombienet_sdk_helpers::{assert_para_throughput, assign_cores, open_hrmp_channel};
 use polkadot_primitives::{CandidateReceiptV2, CoreIndex, HeadData};
@@ -156,16 +156,16 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 	let start_paused = matches!(steps.trim(), "backpressure" | "full-close") && network.is_some();
 	let opening = open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0);
 	if start_paused {
-		tokio::try_join!(opening, sudo(&receiver, queue_call("pause_inbound_channel", 0)))?;
+		tokio::try_join!(opening, sudo(&receiver, queue_call("pause_inbound_channel")))?;
 	} else {
 		opening.await?;
 	}
 
-	let fill_paused_queue = |lane| {
+	let fill_paused_queue = || {
 		let (sender, receiver) = (&sender, &receiver);
 		async move {
 			if !start_paused {
-				sudo(receiver, queue_call("pause_inbound_channel", lane)).await?;
+				sudo(receiver, queue_call("pause_inbound_channel")).await?;
 			}
 			send_large_batch(sender).await
 		}
@@ -187,7 +187,7 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 		}
 	}
 	if step("backpressure") {
-		fill_paused_queue(0).await?;
+		fill_paused_queue().await?;
 		backpressure_and_follow(&sender, &receiver).await?;
 	}
 
@@ -232,7 +232,7 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 
 	if step("full-close") {
 		let lane = u16::from(step("handover"));
-		fill_paused_queue(lane).await?;
+		fill_paused_queue().await?;
 		return close_at_full_window(&sender, &receiver, lane).await;
 	}
 
@@ -249,45 +249,75 @@ async fn handover_and_follow(
 	sender: &OnlineClient<PolkadotConfig>,
 	receiver: &OnlineClient<PolkadotConfig>,
 ) -> Result<(), anyhow::Error> {
-	let closing = sudo(receiver, queue_call("close_inbound_channel", 0)).await?;
-	let inbound_at = |hash, lane| async move {
-		channel_map_at::<InChannelId, InChannelState>(receiver, "InChannels", hash)
-			.await?
-			.remove(&InChannelId { num: lane, ..in_channel() })
-			.ok_or_else(|| anyhow!("missing inbound lane {lane}"))
-	};
-	let old = inbound_at(closing, 0).await?;
-	anyhow::ensure!(old.status == InboundStatus::Closing, "lane 0 did not enter Closing");
-	let mut blocks = receiver.blocks().subscribe_finalized().await?;
-	loop {
-		let block = blocks.next().await.ok_or_else(|| anyhow!("receiver finality ended"))??;
-		let state = inbound_at(block.hash(), 0).await?;
-		if state.status == InboundStatus::Closed && queued_at(receiver, block.hash(), 0).await? == 0
-		{
-			anyhow::ensure!(
-				state.frontier.leaf_count() > old.frontier.leaf_count(),
-				"missing close marker"
-			);
-			log::info!(
-				"Lane 0 drained at leaf {} in finalized receiver block #{}",
-				state.frontier.leaf_count(),
-				block.number()
-			);
-			break;
-		}
-	}
+	// B accepts lane 1 while lane 0 is open, then A's open closes lane 0.
+	let accepted = sudo_in_block(receiver, accept_call(SENDER, 1)).await?;
+	let lanes =
+		channel_map_at::<InChannelId, InChannelState>(receiver, "InChannels", accepted).await?;
+	anyhow::ensure!(
+		[0, 1].iter().all(|&num| lanes
+			.get(&InChannelId { num, ..in_channel() })
+			.is_some_and(|lane| lane.status == InboundStatus::Open)),
+		"{RECEIVER} must hold lanes 0 and 1 open after accepting lane 1 early"
+	);
+	let opened = sudo_in_block(sender, open_call(RECEIVER, 1)).await?;
+	let old = channel_map_at::<OutChannelId, OutChannelState>(sender, "OutChannels", opened)
+		.await?
+		.remove(&out_channel())
+		.ok_or_else(|| anyhow!("missing outbound lane 0"))?;
+	anyhow::ensure!(!old.want_open, "opening lane 1 did not close lane 0");
+	wait_for("lane 0 to retire on both chains", || {
+		lane_retired(sender, receiver, SENDER, RECEIVER, 0)
+	})
+	.await?;
+	wait_opened(sender, receiver, RECEIVER, 1).await?;
+	log::info!("Lane 0 retired and lane 1 is open");
 
-	open_spec_msg_channel(sender, receiver, SENDER, RECEIVER, 1).await?;
 	anyhow::ensure!(
 		sent_count(sender, 1).await? == 0 &&
-			inbound_at(best_hash(receiver).await?, 1).await?.frontier == MmrFrontier::new(),
+			channel_map::<InChannelId, InChannelState>(receiver, "InChannels")
+				.await?
+				.get(&InChannelId { num: 1, ..in_channel() })
+				.is_some_and(|lane| lane.frontier == MmrFrontier::new()),
 		"replacement lane must start with an empty stream"
 	);
 	let blocks = receiver.blocks().subscribe_finalized().await?;
 	let (_, ids) = submit_sudo(sender, send_xcm_to(RECEIVER), true).await?;
 	let [id] = ids.as_slice() else { return Err(anyhow!("expected one send on lane 1")) };
-	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))]), 1)
-		.await
+	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))])).await
+}
+
+/// Whether `from -> to` lane `lane` is gone on the receiver and the sender read a `Closed` register
+/// acknowledging every leaf it sent, close marker included.
+async fn lane_retired(
+	sender: &OnlineClient<PolkadotConfig>,
+	receiver: &OnlineClient<PolkadotConfig>,
+	from: u32,
+	to: u32,
+	lane: u16,
+) -> Result<bool, anyhow::Error> {
+	let inbound = InChannelId { sender: from.into(), domain: 0, num: lane };
+	if channel_map::<InChannelId, InChannelState>(receiver, "InChannels")
+		.await?
+		.contains_key(&inbound)
+	{
+		return Ok(false);
+	}
+	let outbound = OutChannelId { recipient: to.into(), domain: 0, num: lane };
+	let Some(register) = channel_map::<OutChannelId, OutChannelState>(sender, "OutChannels")
+		.await?
+		.remove(&outbound)
+		.and_then(|state| state.register)
+	else {
+		return Ok(false);
+	};
+	let frontiers: Vec<(StreamId, MmrFrontier)> =
+		call_at(sender, Some(best_hash(sender).await?), "SpecMsgApi_outbound_frontiers", &[])
+			.await?;
+	let sent = frontiers
+		.iter()
+		.find_map(|(id, frontier)| (*id == outbound.data_stream()).then(|| frontier.leaf_count()));
+	Ok(register.register.status == RegisterStatus::Closed &&
+		Some(register.register.up_to.0) == sent)
 }
 
 /// Send an XCM `SENDER -> RECEIVER` over the open channel and follow it to execution, logging
@@ -762,7 +792,7 @@ async fn backpressure_and_follow(
 	// Ids of sends in a block that is later retracted change when the sends are included again,
 	// so delivery is checked on the stream instead: the receiver consumes all of it, in order as
 	// the PVF checks, and its queue for the channel settles every message.
-	sudo(receiver, queue_call("resume_inbound_channel", 0)).await?;
+	sudo(receiver, queue_call("resume_inbound_channel")).await?;
 	log::info!("{RECEIVER} resumed its queue");
 	let sent = sent_count(sender, 0).await?;
 	let mut drained = false;
@@ -795,13 +825,9 @@ async fn backpressure_and_follow(
 	Ok(())
 }
 
-fn queue_call(name: &str, lane: u16) -> Value {
-	tx(
-		"SpecMessaging",
-		name,
-		vec![Value::u128(SENDER.into()), Value::u128(0), Value::u128(lane.into())],
-	)
-	.into_value()
+/// A call on the receiver's queue for `SENDER`'s domain-0 lanes.
+fn queue_call(name: &str) -> Value {
+	tx("SpecMessaging", name, vec![Value::u128(SENDER.into()), Value::u128(0)]).into_value()
 }
 
 async fn send_large_batch(sender: &OnlineClient<PolkadotConfig>) -> Result<(), anyhow::Error> {
@@ -850,7 +876,7 @@ async fn close_at_full_window(
 	// The last ACK can still be in flight after the paused queue stops admitting leaves.
 	wait_for("the sender to confirm the receiver's full queue", || async {
 		let hash = receiver.blocks().at_latest().await?.hash();
-		let Some(book) = queue_book_at(receiver, hash, lane).await? else { return Ok(false) };
+		let Some(book) = queue_book_at(receiver, hash).await? else { return Ok(false) };
 		let field = |name| {
 			book.at(name)
 				.and_then(|v| v.as_u128())
@@ -941,20 +967,15 @@ async fn close_at_full_window(
 	);
 
 	let sender_close = block.number();
-	let resumed = sudo(receiver, queue_call("resume_inbound_channel", lane)).await?;
+	let resumed = sudo(receiver, queue_call("resume_inbound_channel")).await?;
 	let receiver_resume = receiver.blocks().at(resumed).await?.number();
 	wait_for("both chains to advance after close and the receiver to settle the queue", || async {
 		let block = receiver.blocks().at_latest().await?;
 		if block.number() <= receiver_resume || finalized_number(sender).await? <= sender_close {
 			return Ok(false);
 		}
-		let states =
-			channel_map_at::<InChannelId, InChannelState>(receiver, "InChannels", block.hash())
-				.await?;
-		let drained = states
-			.get(&InChannelId { num: lane, ..in_channel() })
-			.is_some_and(|s| s.status == InboundStatus::Closed && s.frontier == end) &&
-			queued_at(receiver, block.hash(), lane).await? == 0;
+		let drained = lane_retired(sender, receiver, SENDER, RECEIVER, lane).await? &&
+			queued_at(receiver, block.hash()).await? == 0;
 		if drained {
 			log::info!(
 				"Full-window close drained in finalized receiver block #{} at leaf {}, queue empty",
@@ -1045,7 +1066,7 @@ async fn delivered_ids(
 				&mut event.field_bytes(),
 			)?;
 		anyhow::ensure!(
-			origin == AggregateMessageOrigin::SpecMsg(in_channel()) && success,
+			origin == AggregateMessageOrigin::SpecMsg(in_channel().queue()) && success,
 			"XCM {:#x} at block #{}: origin {origin:?}, success {success}",
 			H256::from(id),
 			block.number(),
@@ -1098,15 +1119,14 @@ async fn sent_count(
 
 /// The messages the receiver's queue for the channel holds, at its best block.
 async fn queued(receiver: &OnlineClient<PolkadotConfig>) -> Result<u64, anyhow::Error> {
-	queued_at(receiver, best_hash(receiver).await?, 0).await
+	queued_at(receiver, best_hash(receiver).await?).await
 }
 
 async fn queued_at(
 	receiver: &OnlineClient<PolkadotConfig>,
 	hash: H256,
-	lane: u16,
 ) -> Result<u64, anyhow::Error> {
-	let Some(book) = queue_book_at(receiver, hash, lane).await? else { return Ok(0) };
+	let Some(book) = queue_book_at(receiver, hash).await? else { return Ok(0) };
 	book.at("message_count")
 		.and_then(|count| count.as_u128())
 		.map(|count| count as u64)
@@ -1116,14 +1136,12 @@ async fn queued_at(
 async fn queue_book_at(
 	receiver: &OnlineClient<PolkadotConfig>,
 	hash: H256,
-	lane: u16,
 ) -> Result<Option<Value<u32>>, anyhow::Error> {
 	let origin = Value::unnamed_variant(
 		"SpecMsg",
 		[Value::named_composite([
 			("sender", Value::u128(SENDER.into())),
 			("domain", Value::u128(0)),
-			("num", Value::u128(lane.into())),
 		])],
 	);
 	let query = subxt::dynamic::storage("MessageQueue", "BookStateFor", vec![origin]);
@@ -1237,7 +1255,7 @@ async fn late_node_steps(
 	};
 	network.add_collator(LATE_NODE, options, SENDER).await?;
 
-	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))]), 0)
+	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))]))
 		.await?;
 	log::info!("{LATE_NODE} served the historical XCM from block #{sent}");
 	send_and_follow(&relay, &sender, &receiver).await?;
@@ -1378,8 +1396,8 @@ async fn spec_msg_routes_across_three_parachains() -> Result<(), anyhow::Error> 
 		]);
 		anyhow::ensure!(routes.len() == 3, "route probes must have distinct ids");
 		tokio::try_join!(
-			check_destination(at_b, RECEIVER, &routes, 0),
-			check_destination(at_c, THIRD, &routes, 0)
+			check_destination(at_b, RECEIVER, &routes),
+			check_destination(at_c, THIRD, &routes)
 		)?;
 		Ok(())
 	};
@@ -1392,7 +1410,6 @@ async fn check_destination(
 	mut blocks: StreamOfResults<Block<PolkadotConfig, OnlineClient<PolkadotConfig>>>,
 	dest: u32,
 	routes: &BTreeMap<Vec<u8>, (u32, u32)>,
-	lane: u16,
 ) -> Result<(), anyhow::Error> {
 	let expected = routes.values().filter(|(_, to)| *to == dest).count();
 	let mut received = BTreeSet::new();
@@ -1409,9 +1426,9 @@ async fn check_destination(
 					&mut event.field_bytes(),
 				)?;
 			let Some(&(from, to)) = routes.get(id.as_bytes()) else { continue };
-			let channel = InChannelId { sender: from.into(), domain: 0, num: lane };
+			let queue = InboundQueueId { sender: from.into(), domain: 0 };
 			anyhow::ensure!(
-				dest == to && origin == AggregateMessageOrigin::SpecMsg(channel),
+				dest == to && origin == AggregateMessageOrigin::SpecMsg(queue),
 				"XCM {id:#x} expected {from} -> {to}, got {origin:?} on {dest}"
 			);
 			anyhow::ensure!(success && received.insert(id), "failed or repeated XCM {id:#x}");
@@ -1442,9 +1459,7 @@ async fn spec_msg_drains_channels_closed_by_either_peer() -> Result<(), anyhow::
 		open_spec_msg_channel(&a, &b, SENDER, RECEIVER, 0).await?;
 		open_spec_msg_channel(&b, &a, RECEIVER, SENDER, 0).await?;
 
-		let inbound = |peer: u32| InChannelId { sender: peer.into(), domain: 0, num: 0 };
-		let at_a = inbound(RECEIVER);
-		let at_b = inbound(SENDER);
+		let at_a = InChannelId { sender: RECEIVER.into(), domain: 0, num: 0 };
 		let reverse_start = channel_map::<InChannelId, InChannelState>(&a, "InChannels")
 			.await?
 			.get(&at_a)
@@ -1506,37 +1521,22 @@ async fn spec_msg_drains_channels_closed_by_either_peer() -> Result<(), anyhow::
 			 frontier {reverse_start} -> {consumed}, batch end {end}"
 		);
 		let observe = |client: OnlineClient<PolkadotConfig>,
-		               key: InChannelId,
 		               source: OnlineClient<PolkadotConfig>,
+		               from: u32,
 		               dest: u32,
 		               ids: Vec<Vec<u8>>,
 		               mut blocks| async move {
 			let expected: BTreeMap<_, _> = ids.iter().cloned().map(|id| (id, "SpecMsg")).collect();
 			anyhow::ensure!(expected.len() == ids.len(), "duplicate sent XCM id");
 			wait_for_routed_messages(&mut blocks, &expected, &mut BTreeSet::new()).await?;
-			wait_for("the finalized receiver frontier to consume the close marker", || async {
-				let hash = client.blocks().at_latest().await?.hash();
-				let states =
-					channel_map_at::<InChannelId, InChannelState>(&client, "InChannels", hash)
-						.await?;
-				let Some(state) = states.get(&key) else { return Ok(false) };
-				if state.status != InboundStatus::Closed {
-					return Ok(false);
-				}
-				let source_hash = source.blocks().at_latest().await?.hash();
-				let streams: Vec<(StreamId, MmrFrontier)> =
-					call_at(&source, Some(source_hash), "SpecMsgApi_outbound_frontiers", &[])
-						.await?;
-				let stream = key.sender_data_stream(dest.into()).1;
-				Ok(streams
-					.iter()
-					.any(|(id, frontier)| *id == stream && *frontier == state.frontier))
+			wait_for("the receiver to consume the close marker and retire the lane", || {
+				lane_retired(&source, &client, from, dest, 0)
 			})
 			.await
 		};
 		tokio::try_join!(
-			observe(b.clone(), at_b, a.clone(), RECEIVER, forward_ids, blocks_b),
-			observe(a, at_a, b, SENDER, reverse_ids, blocks_a)
+			observe(b.clone(), a.clone(), SENDER, RECEIVER, forward_ids, blocks_b),
+			observe(a, b, RECEIVER, SENDER, reverse_ids, blocks_a)
 		)?;
 		Ok(())
 	};
@@ -2907,37 +2907,31 @@ async fn submit_open(
 ) -> Result<(), anyhow::Error> {
 	log::info!("Opening channel {from} -> {to}");
 	// Either order works, so submit both at once; the wait below polls best blocks.
-	let open = sudo_in_block(
-		sender,
-		Value::unnamed_variant(
-			"SpecMessaging",
-			[Value::named_variant(
-				"open_channel",
-				[
-					("recipient", Value::u128(to.into())),
-					("domain", Value::u128(0)),
-					("num", Value::u128(lane.into())),
-				],
-			)],
-		),
-	);
-	let accept = sudo_in_block(
-		receiver,
-		Value::unnamed_variant(
-			"SpecMessaging",
-			[Value::named_variant(
-				"accept_open_channel",
-				[
-					("sender", Value::u128(from.into())),
-					("domain", Value::u128(0)),
-					("num", Value::u128(lane.into())),
-				],
-			)],
-		),
-	);
-	tokio::try_join!(open, accept)?;
-
+	tokio::try_join!(
+		sudo_in_block(sender, open_call(to, lane)),
+		sudo_in_block(receiver, accept_call(from, lane))
+	)?;
 	Ok(())
+}
+
+/// The sender's `open_channel` for the XCM lane `lane` to `to`.
+fn open_call(to: u32, lane: u16) -> Value {
+	tx(
+		"SpecMessaging",
+		"open_channel",
+		vec![Value::u128(to.into()), Value::u128(0), Value::u128(lane.into())],
+	)
+	.into_value()
+}
+
+/// The receiver's `accept_open_channel` for the XCM lane `lane` from `from`.
+fn accept_call(from: u32, lane: u16) -> Value {
+	tx(
+		"SpecMessaging",
+		"accept_open_channel",
+		vec![Value::u128(from.into()), Value::u128(0), Value::u128(lane.into())],
+	)
+	.into_value()
 }
 
 /// Wait until the outbound channel carries sends.
@@ -3098,14 +3092,14 @@ async fn channel_states(
 }
 
 /// Every entry of a `SpecMessaging` channel map at the best block.
-async fn channel_map<K: Decode + Ord, V: Decode>(
+async fn channel_map<K: ChannelKey, V: Decode>(
 	client: &OnlineClient<PolkadotConfig>,
 	map: &str,
 ) -> Result<BTreeMap<K, V>, anyhow::Error> {
 	channel_map_at(client, map, best_hash(client).await?).await
 }
 
-async fn channel_map_at<K: Decode + Ord, V: Decode>(
+async fn channel_map_at<K: ChannelKey, V: Decode>(
 	client: &OnlineClient<PolkadotConfig>,
 	map: &str,
 	hash: H256,
@@ -3116,7 +3110,10 @@ async fn channel_map_at<K: Decode + Ord, V: Decode>(
 	let mut out = BTreeMap::new();
 	while let Some(entry) = entries.next().await {
 		let entry = entry?;
-		out.insert(map_key(&entry.key_bytes)?, V::decode(&mut &entry.value.into_encoded()[..])?);
+		out.insert(
+			K::from_storage_key(&entry.key_bytes)?,
+			V::decode(&mut &entry.value.into_encoded()[..])?,
+		);
 	}
 	Ok(out)
 }
@@ -3125,6 +3122,27 @@ async fn channel_map_at<K: Decode + Ord, V: Decode>(
 fn map_key<K: Decode>(key_bytes: &[u8]) -> Result<K, anyhow::Error> {
 	let key = key_bytes.get(40..).ok_or_else(|| anyhow!("short storage key"))?;
 	Ok(K::decode(&mut &key[..])?)
+}
+
+/// A `SpecMessaging` channel map key, decoded from a full storage key.
+trait ChannelKey: Ord + Sized {
+	fn from_storage_key(key_bytes: &[u8]) -> Result<Self, anyhow::Error>;
+}
+
+impl ChannelKey for OutChannelId {
+	fn from_storage_key(key_bytes: &[u8]) -> Result<Self, anyhow::Error> {
+		map_key(key_bytes)
+	}
+}
+
+/// `InChannels` is keyed by the hashed queue, then the big-endian lane number.
+impl ChannelKey for InChannelId {
+	fn from_storage_key(key_bytes: &[u8]) -> Result<Self, anyhow::Error> {
+		let mut key = key_bytes.get(40..).ok_or_else(|| anyhow!("short storage key"))?;
+		let queue = InboundQueueId::decode(&mut key)?;
+		let num = u16::from_be_bytes(<[u8; 2]>::decode(&mut key)?);
+		Ok(Self { sender: queue.sender, domain: queue.domain, num })
+	}
 }
 
 /// The hash of a chain's latest best block.
