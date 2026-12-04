@@ -286,8 +286,8 @@ async fn handover_and_follow(
 	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))])).await
 }
 
-/// Whether `from -> to` lane `lane` is gone on the receiver and the sender read a `Closed` register
-/// acknowledging every leaf it sent, close marker included.
+/// Whether `from -> to` lane `lane` is gone on both chains: the receiver published its final ACK
+/// and the sender applied it.
 async fn lane_retired(
 	sender: &OnlineClient<PolkadotConfig>,
 	receiver: &OnlineClient<PolkadotConfig>,
@@ -296,28 +296,13 @@ async fn lane_retired(
 	lane: u16,
 ) -> Result<bool, anyhow::Error> {
 	let inbound = InChannelId { sender: from.into(), domain: 0, num: lane };
-	if channel_map::<InChannelId, InChannelState>(receiver, "InChannels")
-		.await?
-		.contains_key(&inbound)
-	{
-		return Ok(false);
-	}
 	let outbound = OutChannelId { recipient: to.into(), domain: 0, num: lane };
-	let Some(register) = channel_map::<OutChannelId, OutChannelState>(sender, "OutChannels")
+	Ok(!channel_map::<InChannelId, InChannelState>(receiver, "InChannels")
 		.await?
-		.remove(&outbound)
-		.and_then(|state| state.register)
-	else {
-		return Ok(false);
-	};
-	let frontiers: Vec<(StreamId, MmrFrontier)> =
-		call_at(sender, Some(best_hash(sender).await?), "SpecMsgApi_outbound_frontiers", &[])
-			.await?;
-	let sent = frontiers
-		.iter()
-		.find_map(|(id, frontier)| (*id == outbound.data_stream()).then(|| frontier.leaf_count()));
-	Ok(register.register.status == RegisterStatus::Closed &&
-		Some(register.register.up_to.0) == sent)
+		.contains_key(&inbound) &&
+		!channel_map::<OutChannelId, OutChannelState>(sender, "OutChannels")
+			.await?
+			.contains_key(&outbound))
 }
 
 /// Send an XCM `SENDER -> RECEIVER` over the open channel and follow it to execution, logging
@@ -2924,12 +2909,17 @@ fn open_call(to: u32, lane: u16) -> Value {
 	.into_value()
 }
 
-/// The receiver's `accept_open_channel` for the XCM lane `lane` from `from`.
+/// The receiver's `accept_open_channel` for the XCM lane `lane` from `from`, at `MAX_LEAF`.
 fn accept_call(from: u32, lane: u16) -> Value {
 	tx(
 		"SpecMessaging",
 		"accept_open_channel",
-		vec![Value::u128(from.into()), Value::u128(0), Value::u128(lane.into())],
+		vec![
+			Value::u128(from.into()),
+			Value::u128(0),
+			Value::u128(lane.into()),
+			Value::u128(MAX_LEAF as u128),
+		],
 	)
 	.into_value()
 }
