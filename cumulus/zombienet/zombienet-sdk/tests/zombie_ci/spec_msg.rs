@@ -2867,12 +2867,12 @@ async fn open_spec_msg_channel(
 		in_channels.get(&InChannelId { sender: from.into(), domain: 0, num: lane }),
 		out_channels.get(&OutChannelId { recipient: to.into(), domain: 0, num: lane }),
 	) {
-		if let (Some(published), Some(read)) = (in_state.published, out_state.register) {
+		if let Some(read) = out_state.register {
 			log::info!(
 				"Checkpoint 1/6, channel: {from} -> {to} is open ({to} consumed \
 				 {from}'s stream up to leaf {}, {from} read the `Ack` register at leaf {}: \
 				 up to {}, lane {lane})",
-				published.up_to.0,
+				in_state.frontier.leaf_count(),
 				read.position.0,
 				read.register.up_to.0,
 			);
