@@ -2306,6 +2306,72 @@ impl ForkLog {
 	}
 }
 
+/// Check the receiver's Requires against the roots eligible at each submission parent.
+async fn check_fork_requires(
+	relay: &OnlineClient<PolkadotConfig>,
+	checked_through: &mut u32,
+	relay_parent_offset: u32,
+) -> anyhow::Result<(usize, usize)> {
+	let mut block = relay.blocks().at_latest().await?;
+	let finalized = block.number();
+	let mut newest_count = 0;
+	let mut older_count = 0;
+	while block.number() > *checked_through {
+		for xt in block.extrinsics().await?.iter() {
+			if xt.pallet_name()? != "ParaInherent" || xt.variant_name()? != "enter" {
+				continue;
+			}
+			let inherent: polkadot_primitives::InherentData =
+				DecodeAll::decode_all(&mut xt.field_bytes())?;
+			for backed in inherent.backed_candidates {
+				let candidate = backed.candidate();
+				if candidate.descriptor.para_id() != RECEIVER.into() {
+					continue;
+				}
+				let signals = candidate.commitments.ump_signals().map_err(|e| anyhow!("{e:?}"))?;
+				let Some(required) = signals.requires().and_then(|set| set.get(SENDER.into()))
+				else {
+					continue;
+				};
+				let mut at = candidate.descriptor.scheduling_parent();
+				if candidate.descriptor.version() ==
+					polkadot_primitives::CandidateDescriptorVersion::V3
+				{
+					for _ in 0..relay_parent_offset {
+						at = relay.blocks().at(at).await?.header().parent_hash;
+					}
+				}
+				let newest: Option<polkadot_primitives::StreamsRoot> = call_at(
+					relay,
+					Some(at),
+					"ParachainHost_newest_included_provides",
+					&ParaId::from(SENDER).encode(),
+				)
+				.await?;
+				if newest.as_ref() == Some(required) {
+					newest_count += 1;
+				} else {
+					let window: Vec<polkadot_primitives::StreamsRoot> = call_at(
+						relay,
+						Some(at),
+						"ParachainHost_recent_provides",
+						&ParaId::from(SENDER).encode(),
+					)
+					.await?;
+					anyhow::ensure!(
+						window.contains(required),
+						"receiver requires {required:?} outside the sender's window at {at:?}"
+					);
+					older_count += 1;
+				}
+			}
+		}
+		block = relay.blocks().at(block.header().parent_hash).await?;
+	}
+	*checked_through = finalized;
+	Ok((newest_count, older_count))
+}
+
 /// Delivery through relay reorgs. The relay validators claim most slots as primary, so the relay
 /// chain forks at most heights and reorgs revert sender inclusions. The sender sends XCMs until
 /// two rarer events have both happened: the receiver's newest sender root went back to an earlier
@@ -2326,6 +2392,9 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 		network.get_node(RECEIVER_COLLATOR)?.wait_client().await?;
 	open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
 
+	let mut checked_through = finalized_number(&relay).await?;
+	let (mut newest, mut older) = (0, 0);
+	let offset = call_at(&receiver, None, "RelayParentOffsetApi_relay_parent_offset", &[]).await?;
 	let log = std::sync::Arc::new(std::sync::Mutex::new(ForkLog::default()));
 	let mut all = relay.blocks().subscribe_all().await?;
 	let mut finalized = relay.blocks().subscribe_finalized().await?;
@@ -2401,6 +2470,10 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 	let deadline = std::time::Instant::now() + Duration::from_secs(fork_secs());
 	let mut batches = 0u32;
 	loop {
+		let (newest_in_batch, older_in_batch) =
+			check_fork_requires(&relay, &mut checked_through, offset).await?;
+		newest += newest_in_batch;
+		older += older_in_batch;
 		let covered = {
 			let log = log.lock().unwrap();
 			log.backs > 0 && log.counts().3 > 0
@@ -2410,7 +2483,7 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 		}
 		if std::time::Instant::now() >= deadline {
 			return Err(anyhow!(
-				"no root went back and no sender block was reorged away within {} s: {}",
+				"fork coverage incomplete after {} s ({newest} newest, {older} older Requires): {}",
 				fork_secs(),
 				report(&log.lock().unwrap()),
 			));
@@ -2450,11 +2523,19 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 		Ok(finalized_number(&relay).await? >= last + SETTLED_DEPTH)
 	})
 	.await?;
+	let (newest_in_batch, older_in_batch) =
+		check_fork_requires(&relay, &mut checked_through, offset).await?;
+	newest += newest_in_batch;
+	older += older_in_batch;
+	anyhow::ensure!(newest + older > 0, "observed no receiver Requires during the relay forks");
 	let log = log.lock().unwrap();
 	if log.counts().3 == 0 {
 		return Err(anyhow!("once settled, no sender block was reorged away: {}", report(&log)));
 	}
-	log::info!("Settled: {}", report(&log));
+	log::info!(
+		"Settled with {newest} newest and {older} older verified receiver Requires: {}",
+		report(&log)
+	);
 	log::info!(
 		"{RECEIVER} consumed {SENDER}'s stream to leaf {}, the same frontier the sender holds, \
 		 and settled every XCM",
