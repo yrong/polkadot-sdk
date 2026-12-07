@@ -5901,7 +5901,6 @@ dependencies = [
  "pallet-glutton",
  "pallet-message-queue",
  "pallet-session",
- "pallet-staking",
  "pallet-sudo",
  "pallet-timestamp",
  "pallet-transaction-payment",
@@ -5925,7 +5924,6 @@ dependencies = [
  "sp-transaction-pool",
  "sp-version 29.0.0",
  "staging-parachain-info",
- "staging-xcm-builder",
  "substrate-wasm-builder",
  "tracing",
 ]
