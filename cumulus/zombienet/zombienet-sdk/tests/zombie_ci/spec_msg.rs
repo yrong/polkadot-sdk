@@ -21,9 +21,12 @@ use cumulus_primitives_core::{
 	AggregateMessageOrigin, CumulusDigestItem, ParaId, CUMULUS_CONSENSUS_ID,
 };
 use cumulus_primitives_spec_messaging::{
-	leaf_hash, streams_root::streams_root, ChannelMessage, ConsumptionRecord, InChannelId,
-	InChannelState, InboundQueueId, InboundStatus, MmrFrontier, OutChannelId, OutChannelState,
-	RegisterStatus, StreamId, SPMS_ENGINE_ID,
+	leaf_hash, streams_root::streams_root, ConsumptionRecord, InboundQueueId, MmrFrontier,
+	StreamId, SPMS_ENGINE_ID,
+};
+use cumulus_primitives_spec_messaging_protocol::{
+	ChannelMessage, InChannelId, InChannelState, InboundStatus, OutChannelId, OutChannelState,
+	RegisterStatus,
 };
 use cumulus_zombienet_sdk_helpers::{assert_para_throughput, assign_cores, open_hrmp_channel};
 use polkadot_primitives::{CandidateReceiptV2, CoreIndex, HeadData};

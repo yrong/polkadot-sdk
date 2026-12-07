@@ -6060,6 +6060,7 @@ dependencies = [
  "cid",
  "cumulus-primitives-core",
  "cumulus-primitives-spec-messaging",
+ "cumulus-primitives-spec-messaging-protocol",
  "cumulus-test-runtime",
  "cumulus-zombienet-sdk-helpers",
  "env_logger 0.11.3",
