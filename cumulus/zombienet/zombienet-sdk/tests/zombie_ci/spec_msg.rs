@@ -17,6 +17,7 @@
 use crate::utils::initialize_network;
 use anyhow::anyhow;
 use codec::{Decode, DecodeAll, Encode};
+use cumulus_pallet_spec_messaging::{InChannelState, InboundStatus, OutChannelState};
 use cumulus_primitives_core::{
 	AggregateMessageOrigin, CumulusDigestItem, ParaId, CUMULUS_CONSENSUS_ID,
 };
@@ -25,8 +26,7 @@ use cumulus_primitives_spec_messaging::{
 	StreamId, SPMS_ENGINE_ID,
 };
 use cumulus_primitives_spec_messaging_protocol::{
-	ChannelMessage, InChannelId, InChannelState, InboundStatus, OutChannelId, OutChannelState,
-	RegisterStatus,
+	ChannelMessage, InChannelId, OutChannelId, RegisterStatus,
 };
 use cumulus_zombienet_sdk_helpers::{assert_para_throughput, assign_cores, open_hrmp_channel};
 use polkadot_primitives::{CandidateReceiptV2, CoreIndex, HeadData};
