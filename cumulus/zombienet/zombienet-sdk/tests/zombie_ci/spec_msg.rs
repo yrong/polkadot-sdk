@@ -29,7 +29,10 @@ use cumulus_primitives_spec_messaging_protocol::{
 	ChannelMessage, InChannelId, OutChannelId, RegisterStatus,
 };
 use cumulus_zombienet_sdk_helpers::{assert_para_throughput, assign_cores, open_hrmp_channel};
-use polkadot_primitives::{CandidateReceiptV2, CoreIndex, HeadData};
+use polkadot_primitives::{
+	node_features::FeatureIndex, CandidateDescriptorVersion, CandidateHash, CandidateReceiptV2,
+	CoreIndex, HeadData,
+};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	future::Future,
@@ -175,7 +178,13 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 	};
 
 	if step("deliver") {
+		let mut from = finalized_number(&relay).await?;
 		send_and_follow(&relay, &sender, &receiver).await?;
+		let offset =
+			call_at(&receiver, None, "RelayParentOffsetApi_relay_parent_offset", &[]).await?;
+		let mut v3 = V3Receipts::default();
+		check_fork_requires(&relay, &mut from, offset, &mut v3).await?;
+		v3.check_included()?;
 	}
 	if step("batch") {
 		send_batch_and_follow(&sender, &receiver).await?;
@@ -2309,17 +2318,48 @@ impl ForkLog {
 	}
 }
 
+#[derive(Default)]
+struct V3Receipts {
+	verified: BTreeSet<CandidateHash>,
+	included: BTreeSet<CandidateHash>,
+}
+
+impl V3Receipts {
+	fn check_included(&self) -> anyhow::Result<()> {
+		let count = self.verified.intersection(&self.included).count();
+		anyhow::ensure!(
+			count > 0,
+			"no finalized inclusion of a V3 receiver candidate with verified Requires"
+		);
+		log::info!("Verified Requires for {count} included V3 receiver candidates");
+		Ok(())
+	}
+}
+
 /// Check the receiver's Requires against the roots eligible at each submission parent.
 async fn check_fork_requires(
 	relay: &OnlineClient<PolkadotConfig>,
 	checked_through: &mut u32,
 	relay_parent_offset: u32,
+	v3: &mut V3Receipts,
 ) -> anyhow::Result<(usize, usize)> {
 	let mut block = relay.blocks().at_latest().await?;
 	let finalized = block.number();
 	let mut newest_count = 0;
 	let mut older_count = 0;
 	while block.number() > *checked_through {
+		for event in block.events().await?.iter() {
+			let event = event?;
+			if event.pallet_name() == "ParaInclusion" && event.variant_name() == "CandidateIncluded"
+			{
+				let receipt = CandidateReceiptV2::<H256>::decode(&mut event.field_bytes())?;
+				if receipt.descriptor.para_id() == RECEIVER.into() &&
+					receipt.descriptor.version() == CandidateDescriptorVersion::V3
+				{
+					v3.included.insert(receipt.hash());
+				}
+			}
+		}
 		for xt in block.extrinsics().await?.iter() {
 			if xt.pallet_name()? != "ParaInherent" || xt.variant_name()? != "enter" {
 				continue;
@@ -2367,6 +2407,9 @@ async fn check_fork_requires(
 					);
 					older_count += 1;
 				}
+				if candidate.descriptor.version() == CandidateDescriptorVersion::V3 {
+					v3.verified.insert(candidate.hash());
+				}
 			}
 		}
 		block = relay.blocks().at(block.header().parent_hash).await?;
@@ -2397,6 +2440,7 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 
 	let mut checked_through = finalized_number(&relay).await?;
 	let (mut newest, mut older) = (0, 0);
+	let mut v3 = V3Receipts::default();
 	let offset = call_at(&receiver, None, "RelayParentOffsetApi_relay_parent_offset", &[]).await?;
 	let log = std::sync::Arc::new(std::sync::Mutex::new(ForkLog::default()));
 	let mut all = relay.blocks().subscribe_all().await?;
@@ -2474,7 +2518,7 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 	let mut batches = 0u32;
 	loop {
 		let (newest_in_batch, older_in_batch) =
-			check_fork_requires(&relay, &mut checked_through, offset).await?;
+			check_fork_requires(&relay, &mut checked_through, offset, &mut v3).await?;
 		newest += newest_in_batch;
 		older += older_in_batch;
 		let covered = {
@@ -2527,10 +2571,11 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 	})
 	.await?;
 	let (newest_in_batch, older_in_batch) =
-		check_fork_requires(&relay, &mut checked_through, offset).await?;
+		check_fork_requires(&relay, &mut checked_through, offset, &mut v3).await?;
 	newest += newest_in_batch;
 	older += older_in_batch;
 	anyhow::ensure!(newest + older > 0, "observed no receiver Requires during the relay forks");
+	v3.check_included()?;
 	let log = log.lock().unwrap();
 	if log.counts().3 == 0 {
 		return Err(anyhow!("once settled, no sender block was reorged away: {}", report(&log)));
@@ -3479,6 +3524,16 @@ async fn spawn_network(
 			"num_cores": 2, "max_validators_per_core": 1
 		} } }
 	});
+	let features = [
+		FeatureIndex::ElasticScalingMVP,
+		FeatureIndex::EnableAssignmentsV2,
+		FeatureIndex::CandidateReceiptV2,
+		FeatureIndex::CandidateReceiptV3,
+	]
+	.into_iter()
+	.fold(0u8, |bits, feature| bits | (1 << feature as u8));
+	genesis["configuration"]["config"]["node_features"] =
+		serde_json::json!({ "bits": 8, "data": [features] });
 	if mode == NetworkMode::RelayForks {
 		genesis["babe"] = serde_json::json!({ "epochConfig": {
 			"c": [99, 100], "allowed_slots": "PrimaryAndSecondaryVRFSlots"
