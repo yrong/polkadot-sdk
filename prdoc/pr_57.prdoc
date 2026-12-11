@@ -1,0 +1,9 @@
+title: Check the relay API version once per spec-msg root batch
+doc:
+- audience: Node Operator
+  description: |
+    When a collator reads included roots for several sources at the same relay parent, it
+    checks the relay runtime API version once for the batch.
+crates:
+- name: cumulus-client-spec-msg
+  bump: patch

@@ -91,9 +91,9 @@ pub(crate) trait Chains: Send + Sync {
 	/// The consumption view at the own chain's best block; `None` without `SpecMsgApi`.
 	fn view(&self) -> Option<ChainView>;
 
-	/// `source`'s newest included root as of relay block `head`. `Ok(None)` is the relay runtime
-	/// answering that it has none; `Err` when it did not answer, e.g. the call failed or the
-	/// runtime lacks the API.
+	async fn has_root_api(&self, at: PHash) -> bool;
+
+	/// After the API check, `Ok(None)` means the relay has no root for this source at `head`.
 	async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()>;
 
 	async fn recent_provides(&self, at: PHash, source: ParaId) -> Result<Vec<StreamsRoot>, String>;
@@ -117,10 +117,11 @@ where
 		chain_view(&*self.client, self.client.info().best_hash)
 	}
 
+	async fn has_root_api(&self, at: PHash) -> bool {
+		relay_has_api(&*self.relay, at).await
+	}
+
 	async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()> {
-		if !relay_has_api(&*self.relay, head).await {
-			return Err(());
-		}
 		answered_newest_included_provides(&*self.relay, head, source).await
 	}
 
@@ -274,6 +275,9 @@ pub(crate) async fn drive<H, T, S>(
 		view
 	};
 	let round = |source: ParaId, head: PHash, wants: SourceWants| async move {
+		if !chains.has_root_api(head).await {
+			return source;
+		}
 		match chains.root(head, source).await {
 			Ok(Some(root)) => receiver.on_root(source, root, &wants).await,
 			Ok(None) => receiver.forget(&source),
@@ -353,10 +357,12 @@ async fn included_roots(
 	at: PHash,
 	sources: impl IntoIterator<Item = ParaId>,
 ) -> BTreeMap<ParaId, StreamsRoot> {
+	let mut sources = sources.into_iter().peekable();
+	if sources.peek().is_none() || !chains.has_root_api(at).await {
+		return BTreeMap::new();
+	}
 	futures::future::join_all(
-		sources
-			.into_iter()
-			.map(|source| async move { Some((source, chains.root(at, source).await.ok()??)) }),
+		sources.map(|source| async move { Some((source, chains.root(at, source).await.ok()??)) }),
 	)
 	.await
 	.into_iter()
@@ -614,6 +620,7 @@ mod tests {
 	/// The chains as the test sets them: a channel from each source and a register of our
 	/// channel to it, and the sources' roots per relay head.
 	struct TestChains {
+		version_reads: Mutex<Vec<PHash>>,
 		view: ChainView,
 		view_override: Mutex<Option<ChainView>>,
 		roots: Mutex<BTreeMap<(PHash, ParaId), StreamsRoot>>,
@@ -627,6 +634,11 @@ mod tests {
 	impl Chains for TestChains {
 		fn view(&self) -> Option<ChainView> {
 			Some(self.view_override.lock().clone().unwrap_or_else(|| self.view.clone()))
+		}
+
+		async fn has_root_api(&self, at: PHash) -> bool {
+			self.version_reads.lock().push(at);
+			!self.failing.load(Ordering::SeqCst)
 		}
 
 		async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()> {
@@ -678,6 +690,7 @@ mod tests {
 				)]),
 			};
 			let chains = Arc::new(TestChains {
+				version_reads: Mutex::default(),
 				view: ChainView::new(consumed),
 				view_override: Mutex::new(None),
 				roots: Mutex::new(BTreeMap::new()),
@@ -723,6 +736,22 @@ mod tests {
 			self.imports.unbounded_send(Imported { hash, number: hash, record }).unwrap();
 			self.pool.run_until_stalled();
 		}
+	}
+
+	#[test]
+	fn included_roots_checks_the_version_once_per_nonempty_batch() {
+		use futures::executor::block_on;
+		let h = Harness::new();
+		let at = head(1);
+		let root = h.source(live()).author(vec![(channel(US), payloads(1, 1))]);
+		h.chains.roots.lock().insert((at, live()), root);
+
+		assert!(block_on(included_roots(&*h.chains, at, [])).is_empty());
+		assert_eq!(
+			block_on(included_roots(&*h.chains, at, [live(), stalled()])),
+			BTreeMap::from([(live(), root)])
+		);
+		assert_eq!(*h.chains.version_reads.lock(), [at]);
 	}
 
 	fn recovery_record(h: &Harness) -> ConsumptionRecord {
