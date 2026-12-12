@@ -222,9 +222,11 @@ where
 			wants.registers.keys().all(|id| {
 				let stream = id.peer_ack_stream(self.us).1;
 				pool.heads.get(&stream).is_some_and(|head| head.under == *root)
-			}) && wants.channels.iter().all(|(id, stored)| {
-			covers(pool, &id.sender_data_stream(self.us).1, stored.leaf_count())
-		}) && state.unbound_endpoints(*source, *root).next().is_none()
+			}) && wants
+			.channels
+			.iter()
+			.all(|(id, stored)| covers(pool, id.sender_data_stream(self.us).1, stored, root)) &&
+			state.unbound_endpoints(*source, *root).next().is_none()
 	}
 
 	/// `root` is `source`'s newest included root: fetch under it what `wants` names and bind the
@@ -279,7 +281,7 @@ where
 						Held::EndsWithin(count, binding) => {
 							let mut state = self.state.lock();
 							let pool = state.sources.entry(source).or_default();
-							pool.reach.insert(stream, count);
+							pool.reach.insert(stream, cursor..count);
 							pool.insert_binding(stream, count, root, binding);
 						},
 						Held::Unknown => {},
@@ -308,7 +310,7 @@ where
 					let mut state = self.state.lock();
 					let pool = state.sources.entry(source).or_default();
 					pool.insert_payloads(stream, start, response.payloads.into_inner());
-					pool.reach.insert(stream, reach);
+					pool.reach.insert(stream, cursor..reach);
 					pool.insert_binding(stream, end, root, response.lift);
 				}
 				let Some(next) = next else { break };
@@ -824,12 +826,17 @@ fn buffer_full(count: u64, bytes: u64) -> bool {
 	count >= MAX_BUFFERED_PAYLOADS as u64 || bytes >= MAX_BUFFERED_BYTES
 }
 
-/// Whether the pool holds `stream`'s payloads from `cursor` up to what the newest root commits,
-/// or enough that fetching pauses.
-fn covers(pool: &SourcePool, stream: &StreamId, cursor: u64) -> bool {
-	let Some(reach) = pool.reach.get(stream) else { return false };
-	let (count, bytes) = pool.buffered(stream, cursor);
-	buffer_full(count, bytes) || cursor + count >= *reach
+/// Whether the channel has reached the committed head or filled its buffer.
+fn covers(pool: &SourcePool, stream: StreamId, stored: &MmrFrontier, root: &StreamsRoot) -> bool {
+	let Some(reach) = pool.reach.get(&stream) else { return false };
+	let cursor = stored.leaf_count();
+	let (count, bytes) = pool.buffered(&stream, cursor);
+	if !buffer_full(count, bytes) && cursor + count < reach.end {
+		return false;
+	}
+	// A rollback can expose payloads from a sender fork the last fetch did not check.
+	cursor >= reach.start ||
+		ready_prefix(pool, stream, stored, root, count as usize, bytes).is_some()
 }
 
 /// `frontier` with the leaves of `payloads` appended.
