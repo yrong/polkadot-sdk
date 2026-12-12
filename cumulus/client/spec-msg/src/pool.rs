@@ -25,7 +25,7 @@ pub use cumulus_primitives_spec_messaging_protocol::Lift as Binding;
 use polkadot_core_primitives::Hash;
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
-	ops::Bound,
+	ops::{Bound, Range},
 };
 
 /// Source roots kept per source, newest last. Lifts target the newest root the material covers.
@@ -64,8 +64,8 @@ pub struct SourcePool {
 	pub(crate) heads: BTreeMap<StreamId, HeadRead>,
 	/// Bindings by `(stream, leaf count)` and root hash.
 	pub(crate) bindings: BTreeMap<(StreamId, u64), BTreeMap<Hash, Binding>>,
-	/// Per channel stream, the leaf count proved under the newest root.
-	pub(crate) reach: BTreeMap<StreamId, u64>,
+	/// Per channel, the receiver cursor at fetch time through to the newest root's leaf count.
+	pub(crate) reach: BTreeMap<StreamId, Range<u64>>,
 	/// The relay chain has no root for the source: nothing new is planned from it. Its roots,
 	/// bindings and payloads stay, for blocks already built: a cut one lifts by rebasing over the
 	/// payloads.

@@ -659,6 +659,37 @@ fn payloads_survive_a_best_cursor_that_a_reorg_drops() {
 }
 
 #[test]
+fn a_receiver_rollback_refetches_the_prefix_of_the_surviving_sender_fork() {
+	let sender = Sender::new();
+	let receiver = receiver(&sender, Budget::default());
+	let zero = lanes(1, false);
+	let first = sender.author(vec![(lane(0), payloads(1, 1))]);
+	block_on(receiver.on_root(source(), first, &zero));
+	assert!(receiver.is_settled(&source(), &first, &zero));
+
+	// Another collator consumed the replacement leaf before we saw the new sender root.
+	sender.fork_at(0, Model::default());
+	let replacement = payloads(2, 1);
+	let root = sender.author(vec![(lane(0), replacement.clone())]);
+	let mut other = Chain::default();
+	let record = other.enact(&MessagingInherentData {
+		channels: [(in_id(0), replacement.clone())].into(),
+		..Default::default()
+	});
+	receiver.note_block(2, 2, record);
+	let mut one = zero.clone();
+	one.channels.insert(in_id(0), other.frontier);
+	block_on(receiver.on_root(source(), root, &one));
+	assert!(receiver.is_settled(&source(), &root, &one));
+
+	// Only the receiver rolls back. The sender may stay idle indefinitely.
+	block_on(receiver.on_root(source(), root, &zero));
+	let data = offer(&receiver, &view_of(zero));
+	assert_eq!(data.channels.get(&in_id(0)), Some(&replacement));
+	assert_requires(&receiver, &[Chain::default().enact(&data)], root);
+}
+
+#[test]
 fn a_round_fetches_all_three_pages_of_a_channel() {
 	let sender = Sender::new();
 	let leaves = vec![vec![7; 64 * 1024]; 48];
