@@ -25,6 +25,11 @@ doc:
     source peers through the relay chain and parachain DHTs, fetch messages and attach proofs
     for what the runtime consumed. Discovery requires litep2p, an embedded relay chain node
     and distinct chain-spec `protocolId` values for peer chains.
+
+    Nodes expose `parachain_spec_msg_*` Prometheus metrics for message delivery and
+    `parachain_spec_msg_discovery_*` metrics for peer discovery. Delivery means the receiver
+    enqueued the message, not that it executed. See `cumulus/client/spec-msg/src/metrics.rs` for
+    labels and queries.
 crates:
 - name: asset-hub-westend-runtime
   bump: major
