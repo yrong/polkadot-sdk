@@ -390,6 +390,11 @@ pub struct Cli<Config: CliConfig> {
 	)]
 	pub spec_msg_archive_pruning: u64,
 
+	/// Consume backed messages before inclusion. Requires a relay that matches dependencies
+	/// at enactment. The relay API version alone does not establish support.
+	#[arg(long, requires = "enable_spec_msg")]
+	pub spec_msg_optimistic: bool,
+
 	#[arg(skip)]
 	pub(crate) _phantom: PhantomData<Config>,
 }
@@ -456,9 +461,10 @@ impl<Config: CliConfig> Cli<Config> {
 			storage_monitor: self.storage_monitor.clone(),
 			collator_reserved_slots: self.collator_reserved_slots,
 			hop: self.hop.enabled.then(|| self.hop.clone()),
-			spec_msg: self
-				.enable_spec_msg
-				.then_some(SpecMsgConfig { archive_pruning: self.spec_msg_archive_pruning }),
+			spec_msg: self.enable_spec_msg.then_some(SpecMsgConfig {
+				archive_pruning: self.spec_msg_archive_pruning,
+				optimistic: self.spec_msg_optimistic,
+			}),
 		}
 	}
 
@@ -789,7 +795,18 @@ mod tests {
 			.version("0.0.0")
 			.get_matches_from(["polkadot-omni-node", "--enable-spec-msg"]);
 		let cli = Cli::<TestCliConfig>::from_arg_matches(&matches).expect("args parse");
-		assert!(cli.node_extra_args().spec_msg.is_some());
+		assert!(!cli.node_extra_args().spec_msg.expect("enabled; qed").optimistic);
+		let command = || Cli::<TestCliConfig>::command().version("0.0.0");
+		assert!(command()
+			.try_get_matches_from(["polkadot-omni-node", "--spec-msg-optimistic"])
+			.is_err());
+		let matches = command().get_matches_from([
+			"polkadot-omni-node",
+			"--enable-spec-msg",
+			"--spec-msg-optimistic",
+		]);
+		let cli = Cli::<TestCliConfig>::from_arg_matches(&matches).expect("args parse; qed");
+		assert!(cli.node_extra_args().spec_msg.expect("enabled; qed").optimistic);
 	}
 
 	#[test]

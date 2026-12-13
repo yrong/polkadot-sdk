@@ -69,11 +69,13 @@ const NO_OWN_PEERS_INTERVAL: Duration = Duration::from_secs(1);
 pub struct SpecMsgConfig {
 	/// How many blocks behind the finalized one to keep roots and register history for.
 	pub archive_pruning: u64,
+	/// Allow backed roots on a relay that matches dependencies at enactment.
+	pub optimistic: bool,
 }
 
 impl Default for SpecMsgConfig {
 	fn default() -> Self {
-		Self { archive_pruning: ARCHIVE_PRUNING }
+		Self { archive_pruning: ARCHIVE_PRUNING, optimistic: false }
 	}
 }
 
@@ -210,7 +212,9 @@ where
 	}
 
 	let receiver: SpecMsgReceiver = Arc::new(
-		Receiver::new(para_id, Budget::default(), transport).with_metrics(delivery_metrics),
+		Receiver::new(para_id, Budget::default(), transport)
+			.with_optimistic(config.optimistic)
+			.with_metrics(delivery_metrics),
 	);
 	// Only the receiver, on a collator, fetches from other paras.
 	spawner.spawn(

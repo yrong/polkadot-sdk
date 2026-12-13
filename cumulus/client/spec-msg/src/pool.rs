@@ -17,6 +17,7 @@
 
 //! The receiver caches verified channel payloads, `Ack` heads and lift proofs per source.
 
+use crate::relay::SourceRoots;
 use cumulus_primitives_spec_messaging::{MmrExtensionProof, MmrFrontier, StreamId, StreamsRoot};
 use cumulus_primitives_spec_messaging_protocol::HeadResponse;
 pub use cumulus_primitives_spec_messaging_protocol::Lift as Binding;
@@ -80,19 +81,19 @@ impl SourcePool {
 		self.roots.back().copied()
 	}
 
-	/// Make `root` the newest and report whether it was already cached.
-	pub fn push_root(&mut self, root: StreamsRoot) -> bool {
+	/// Keep the entire snapshot and report whether its newest root was already cached.
+	pub fn push_roots(&mut self, roots: &SourceRoots) -> bool {
 		self.forgotten = false;
-		if self.newest_root() == Some(root) {
-			return true;
+		let newest = roots.newest();
+		let cached = self.roots.contains(&newest);
+		if self.newest_root() != Some(newest) {
+			self.reach.clear();
 		}
-		let previous = self.roots.iter().position(|r| *r == root);
-		if let Some(index) = previous {
-			self.roots.remove(index);
+		for root in roots.ordered() {
+			self.roots.retain(|r| r != root);
+			self.roots.push_back(*root);
 		}
-		self.roots.push_back(root);
-		self.reach.clear();
-		while self.roots.len() > ROOTS_KEPT {
+		while self.roots.len() > ROOTS_KEPT.max(1 + roots.pending.len()) {
 			if let Some(old) = self.roots.pop_front() {
 				self.heads.retain(|_, head| head.under != old);
 				for by_root in self.bindings.values_mut() {
@@ -101,7 +102,7 @@ impl SourcePool {
 			}
 		}
 		self.bindings.retain(|_, by_root| !by_root.is_empty());
-		previous.is_some()
+		cached
 	}
 
 	pub fn insert_payloads(&mut self, stream: StreamId, start: u64, payloads: Vec<Vec<u8>>) {
