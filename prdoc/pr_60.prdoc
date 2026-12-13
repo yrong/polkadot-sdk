@@ -1,0 +1,11 @@
+title: 'Exclude retired lanes from spec-msg pending delivery metrics'
+doc:
+- audience: Node Operator
+  description: |-
+    The pending message count and oldest pending timestamp exclude retired lanes.
+    A lane can close without a final acknowledgement, so a drop in pending messages
+    does not imply delivery. Use `parachain_spec_msg_messages_confirmed_total` to
+    track confirmations.
+crates:
+- name: cumulus-client-spec-msg
+  bump: patch

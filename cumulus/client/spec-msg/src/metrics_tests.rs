@@ -106,12 +106,12 @@ fn delivery_counts_only_data_once_across_channels_and_pruning() {
 
 	// Close and the first Data are confirmed. Retention deletes their payloads afterwards.
 	archive
-		.retain(1, Some(&BTreeMap::from([(a, 2)])), 0)
+		.retain(1, Some(&BTreeMap::from([(a, 2), (b, 0)])), 0)
 		.expect("retention succeeds; qed");
 	delivery(&registry, 3, 1, 2);
 	for up_to in [2, 1, 2] {
 		archive
-			.retain_at(1, Some(&BTreeMap::from([(a, up_to)])), 0, 120)
+			.retain_at(1, Some(&BTreeMap::from([(a, up_to), (b, 0)])), 0, 120)
 			.expect("finalized block is archived; qed");
 		delivery(&registry, 3, 1, 2);
 	}
@@ -124,6 +124,36 @@ fn delivery_counts_only_data_once_across_channels_and_pruning() {
 		sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]),
 		Some(0.0),
 	);
+}
+
+#[test]
+fn retiring_a_lane_releases_pending_messages_without_confirming_them() {
+	let (registry, metrics) = metrics();
+	let mut archive = archive(Arc::new(MemoryStore::default()), metrics);
+	let mut model = Model::default();
+	let a = channel(2001);
+	let b = StreamId::Channel { recipient: 2001.into(), domain: 0, num: 1 };
+	let oldest = || sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]);
+	import(&mut archive, &mut model, 1, vec![(a, vec![data(1)])]);
+	archive
+		.retain_at(1, Some(&BTreeMap::from([(a, 0)])), 0, 100)
+		.expect("finalized block is archived; qed");
+	import(&mut archive, &mut model, 2, vec![(b, vec![data(2)])]);
+	archive.retain_at(2, None, 0, 110).expect("finalized block is archived; qed");
+	delivery(&registry, 2, 0, 2);
+	assert_eq!(oldest(), Some(100.0));
+
+	archive
+		.retain_at(2, Some(&BTreeMap::from([(b, 0)])), 0, 120)
+		.expect("finalized block is archived; qed");
+	delivery(&registry, 2, 0, 1);
+	assert_eq!(oldest(), Some(110.0));
+	archive
+		.import_block(3, 2, 3, 0, vec![], None)
+		.expect("idle block extends the tip; qed");
+	archive.retain(3, Some(&BTreeMap::new()), 0).expect("retention succeeds; qed");
+	delivery(&registry, 2, 0, 0);
+	assert_eq!(oldest(), Some(0.0));
 }
 
 #[test]
@@ -253,8 +283,9 @@ fn backfilled_startup_backlog_updates_gauges_but_not_counters() {
 		11,
 		vec![(a, vec![data(3)]), (b, vec![data(4)]), (c, vec![data(5)])],
 	);
+	let marks = BTreeMap::from([(a, 1), (b, 0), (c, 0)]);
 	archive
-		.retain_at(11, Some(&BTreeMap::from([(a, 1)])), 0, 110)
+		.retain_at(11, Some(&marks), 0, 110)
 		.expect("finalized block is archived; qed");
 	assert_eq!(sample(&registry, "messages_sent_total", &[("recipient", "2001")]), Some(2.0));
 	assert_eq!(sample(&registry, "messages_confirmed_total", &[("recipient", "2001")]), Some(0.0));
@@ -268,7 +299,7 @@ fn backfilled_startup_backlog_updates_gauges_but_not_counters() {
 		.expect("backfill reproduces the seed's peaks; qed");
 	for now in [120, 130] {
 		archive
-			.retain_at(11, Some(&BTreeMap::from([(a, 1)])), 0, now)
+			.retain_at(11, Some(&marks), 0, now)
 			.expect("finalized block is archived; qed");
 		delivery(&registry, 2, 0, 3);
 	}
@@ -316,10 +347,10 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 			fetch.finish("success");
 		};
 		no_delivery(&registry);
-		tracker.observe([], &BTreeMap::new(), 0, |_| Some(0), |_, _| None);
+		tracker.observe([], None, 0, |_| Some(0), |_, _| None);
 		tracker.observe(
 			[(a, 2), (b, 1)],
-			&BTreeMap::from([(a, 1)]),
+			Some(&BTreeMap::from([(a, 1), (b, 0)])),
 			100,
 			|_| Some(0),
 			|_, _| Some(data(1)),
@@ -332,7 +363,7 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 		// including any counters already updated during this observation.
 		tracker.observe(
 			[(a, 3), (b, 2)],
-			&BTreeMap::from([(a, 2)]),
+			Some(&BTreeMap::from([(a, 2), (b, 0)])),
 			110,
 			|_| Some(0),
 			|stream, _| if *stream == b { payload.clone() } else { Some(data(1)) },
@@ -340,7 +371,7 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 		no_delivery(&registry);
 		tracker.observe(
 			[(a, 4), (b, 3), (c, 1)],
-			&BTreeMap::new(),
+			None,
 			120,
 			|_| Some(0),
 			|_, _| panic!("withdrawn delivery tracking must not read further payloads"),
@@ -356,17 +387,11 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 		let mut restarted =
 			restarted_metrics.delivery().expect("registered metrics enable delivery; qed");
 		no_delivery(&restarted_registry);
-		restarted.observe(
-			[(a, 4), (b, 3), (c, 1)],
-			&BTreeMap::new(),
-			130,
-			|_| Some(0),
-			|_, _| Some(data(1)),
-		);
+		restarted.observe([(a, 4), (b, 3), (c, 1)], None, 130, |_| Some(0), |_, _| Some(data(1)));
 		delivery(&restarted_registry, 0, 0, 4);
 		restarted.observe(
 			[(a, 5)],
-			&BTreeMap::from([(a, 5)]),
+			Some(&BTreeMap::from([(a, 5)])),
 			140,
 			|_| Some(0),
 			|_, _| Some(data(2)),
@@ -382,7 +407,9 @@ fn withdrawn_delivery_metrics_do_not_prevent_retention() {
 	let stream = channel(2001);
 	let mut model = Model::default();
 	import(&mut archive, &mut model, 1, vec![(stream, vec![data(1)])]);
-	archive.retain(1, Some(&BTreeMap::new()), 0).expect("retention succeeds; qed");
+	archive
+		.retain(1, Some(&BTreeMap::from([(stream, 0)])), 0)
+		.expect("retention succeeds; qed");
 	delivery(&registry, 1, 0, 1);
 	for (hash, payload) in [(2, vec![0]), (3, data(2))] {
 		import(&mut archive, &mut model, hash, vec![(stream, vec![payload])]);

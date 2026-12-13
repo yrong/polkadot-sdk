@@ -1172,8 +1172,6 @@ where
 		let at_finalized = self.state_at(&finalized).ok_or(ArchiveError::UnknownBlock)?;
 		if let Some(delivery) = &mut self.delivery {
 			let backfill = Self::pending_in(&self.store);
-			let empty = BTreeMap::new();
-			let watermarks = watermarks.unwrap_or(&empty);
 			delivery.observe(
 				at_finalized.iter().map(|(stream, state)| (*stream, state.leaf_count)),
 				watermarks,
@@ -1181,7 +1179,9 @@ where
 				|stream| {
 					let floor = Floors::read(&self.store, stream).available_from;
 					(!backfill.contains(stream) ||
-						watermarks.get(stream).is_some_and(|up_to| *up_to >= floor))
+						watermarks
+							.and_then(|marks| marks.get(stream))
+							.is_some_and(|up_to| *up_to >= floor))
 					.then_some(floor)
 				},
 				|stream, position| self.store.get(&payload_key(stream, position)),

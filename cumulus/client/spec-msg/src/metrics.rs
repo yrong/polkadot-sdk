@@ -242,7 +242,7 @@ impl ChannelDelivery {
 	fn observe(
 		&mut self,
 		count: u64,
-		up_to: u64,
+		up_to: Option<u64>,
 		now: u64,
 		baseline_at: u64,
 		retained_from: impl FnOnce() -> Option<u64>,
@@ -259,6 +259,13 @@ impl ChannelDelivery {
 		}
 		self.next = self.next.max(count);
 
+		// A force-close can retire the lane without confirming any pending sends.
+		let Some(up_to) = up_to else {
+			self.pending = VecDeque::new();
+			self.history_pending = false;
+			return Ok((sent, 0));
+		};
+		let up_to = up_to.min(count);
 		if self.history_pending {
 			if up_to >= self.baseline {
 				self.history_pending = false;
@@ -312,7 +319,7 @@ impl DeliveryMetrics {
 	pub(crate) fn observe(
 		&mut self,
 		counts: impl IntoIterator<Item = (StreamId, u64)>,
-		watermarks: &BTreeMap<StreamId, u64>,
+		watermarks: Option<&BTreeMap<StreamId, u64>>,
 		now: u64,
 		retained_from: impl Fn(&StreamId) -> Option<u64>,
 		payload: impl Fn(&StreamId, u64) -> Option<Vec<u8>>,
@@ -332,7 +339,8 @@ impl DeliveryMetrics {
 					..Default::default()
 				}
 			});
-			let up_to = watermarks.get(&stream).copied().unwrap_or(0).min(count);
+			// Only a successful snapshot can establish that a lane has retired.
+			let up_to = watermarks.map_or(Some(0), |marks| marks.get(&stream).copied());
 			let (sent, confirmed) = match channel.observe(
 				count,
 				up_to,
