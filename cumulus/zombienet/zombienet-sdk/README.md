@@ -20,3 +20,20 @@ You can also just use `run.sh` that setups everything for you and runs the tests
 
 In addition, you can specify a base directory with `ZOMBIENET_SDK_BASE_DIR=/my/dir/of/choice`. All chain files and logs
 will be placed in that directory.
+
+## Demonstrate same-block inclusion
+
+Run the native Rococo test from the repository root with binaries from this branch.
+
+```sh
+cargo build --release -p polkadot-test-malus --bin malus
+bash cumulus/zombienet/zombienet-sdk/run-spec-msg.sh spec_msg_v3_joint_enactment
+```
+
+Only the receiver enables `--spec-msg-optimistic`. Validators withhold availability for
+the sender's new commitment until the receiver has a quorum. The test releases the sender
+and checks that both V3 candidate hashes appear in the same finalized relay block.
+
+In `target/spec-msg-e2e/spec_msg_v3_joint_enactment.log`, look for `Joint enactment`.
+The preceding lines show the matching root and the two candidate hashes. The last check
+follows the tagged XCM to successful execution on the receiver.

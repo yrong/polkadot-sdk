@@ -67,13 +67,18 @@ pub(super) fn sibling(para: u32) -> Value {
 /// `PolkadotXcm::send` of `[UnsubscribeVersion]` to sibling `para`. Penpal's barrier admits it
 /// from any origin, and it executes without paying or sending anything back.
 pub(super) fn send_xcm_to(para: u32) -> Value {
+	send_xcm_with_topic(para, None)
+}
+
+pub(super) fn send_xcm_with_topic(para: u32, topic: Option<[u8; 32]>) -> Value {
 	let dest = sibling(para);
+	let mut instructions = vec![Value::unnamed_variant("UnsubscribeVersion", [])];
+	if let Some(topic) = topic {
+		instructions.push(Value::unnamed_variant("SetTopic", [Value::from_bytes(topic)]));
+	}
 	let message = Value::unnamed_variant(
 		"V5",
-		[Value::unnamed_composite([Value::unnamed_composite([Value::unnamed_variant(
-			"UnsubscribeVersion",
-			[],
-		)])])],
+		[Value::unnamed_composite([Value::unnamed_composite(instructions)])],
 	);
 	Value::unnamed_variant(
 		"PolkadotXcm",

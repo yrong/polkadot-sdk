@@ -294,7 +294,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	system_version: 1,
 };
 
-const RELAY_PARENT_OFFSET: u32 = 0;
+const RELAY_PARENT_OFFSET: u32 = 1;
 
 /// Maximum parachain blocks per relay parent, across all assigned cores.
 const BLOCK_PROCESSING_VELOCITY: u32 = 3;
@@ -624,7 +624,7 @@ impl cumulus_pallet_parachain_system::Config for Runtime {
 	>;
 
 	type RelayParentOffset = ConstU32<RELAY_PARENT_OFFSET>;
-	type SchedulingSignatureVerifier = ();
+	type SchedulingSignatureVerifier = cumulus_pallet_aura_ext::AuraSchedulingVerifier<Runtime>;
 	type ConsumptionRecordSource = SpecMessaging;
 }
 
