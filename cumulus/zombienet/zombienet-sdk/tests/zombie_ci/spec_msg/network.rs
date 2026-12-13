@@ -98,7 +98,12 @@ pub(super) enum NetworkMode {
 		gate: std::path::PathBuf,
 	},
 	/// Withhold sender availability and allow the receiver to consume backed roots.
-	JointEnactment(std::path::PathBuf),
+	Optimistic {
+		gate: std::path::PathBuf,
+		/// Add Eve, a second sender collator without an Aura key, and run two validators on
+		/// `rococo-dev` whatever `SPEC_MSG_RELAY` says.
+		catch_up: bool,
+	},
 	/// The sender chain also has [`HIDDEN_NODE`], a full node that publishes no provider record on
 	/// the relay chain DHT (`--no-dht-bootnode`): only the sender's own DHT knows it.
 	HiddenSenderNode,
@@ -121,7 +126,12 @@ pub(super) async fn spawn_network(
 ) -> Result<Network<LocalFileSystem>, anyhow::Error> {
 	let images = zombienet_sdk::environment::get_images_from_env();
 	let receiver = if mode == NetworkMode::AssetHub { asset_hub::ASSET_HUB } else { RECEIVER };
-	let relay = if mode == NetworkMode::AssetHub { "westend" } else { relay() };
+	let catch_up = matches!(mode, NetworkMode::Optimistic { catch_up: true, .. });
+	let relay = match mode {
+		NetworkMode::AssetHub => "westend",
+		_ if catch_up => "rococo",
+		_ => relay(),
+	};
 	let mut nodes = vec![
 		(SENDER, SENDER_COLLATOR, SENDER_P2P_PORT, SENDER_RPC_PORT),
 		(receiver, RECEIVER_COLLATOR, RECEIVER_P2P_PORT, RECEIVER_RPC_PORT),
@@ -132,7 +142,7 @@ pub(super) async fn spawn_network(
 	// `with_args` replaces the default arguments.
 	let withheld = match &mode {
 		NetworkMode::Withhold { para, gate } => Some((*para, gate)),
-		NetworkMode::JointEnactment(gate) => Some((SENDER, gate)),
+		NetworkMode::Optimistic { gate, .. } => Some((SENDER, gate)),
 		_ => None,
 	};
 	let gate: Option<Vec<zombienet_sdk::Arg>> = withheld.map(|(para, gate)| {
@@ -147,6 +157,15 @@ pub(super) async fn spawn_network(
 			"num_cores": 2, "max_validators_per_core": 1
 		} } }
 	});
+	if catch_up {
+		// Registration supplies one core per para. Give the receiver time to reach quorum
+		// before rotation expires the unavailable sender.
+		let config = &mut genesis["configuration"]["config"];
+		config["scheduler_params"]["num_cores"] = 0.into();
+		config["scheduler_params"]["group_rotation_frequency"] = 10.into();
+		config["scheduler_params"]["paras_availability_period"] = 6.into();
+		config["minimum_validation_upgrade_delay"] = 7.into();
+	}
 	if matches!(mode, NetworkMode::Withhold { para: RECEIVER, .. }) {
 		// Expire withheld candidates within the retry test; keep their execution parents eligible.
 		genesis["configuration"]["config"]["scheduler_params"]["group_rotation_frequency"] =
@@ -175,10 +194,13 @@ pub(super) async fn spawn_network(
 			.with_args(args.clone()),
 		None => node,
 	};
+	// Rococo Local changes sessions before both pending candidates can time out.
+	let chain = if catch_up { "rococo-dev".to_string() } else { format!("{relay}-local") };
 	let mut network = NetworkConfigBuilder::new().with_relaychain(|r| {
 		let mut r = r
-			.with_chain(format!("{relay}-local").as_str())
+			.with_chain(chain.as_str())
 			.with_genesis_overrides(genesis)
+			.with_override_session_0(catch_up)
 			.with_default_command("polkadot")
 			.with_default_image(images.polkadot.as_str())
 			.with_default_args(vec![
@@ -188,6 +210,9 @@ pub(super) async fn spawn_network(
 			.with_validator(|node| {
 				validator(node.with_name("alice").with_rpc_port(RELAY_RPC_PORT))
 			});
+		if catch_up {
+			return r.with_validator(|node| validator(node.with_name("bob")));
+		}
 		for name in ["bob", "validator-2", "validator-3"] {
 			r = r.with_validator(|node| validator(node.with_name(name)));
 		}
@@ -206,7 +231,7 @@ pub(super) async fn spawn_network(
 			("--authoring", "slot-based").into(),
 			("--enable-spec-msg").into(),
 		];
-		if id == RECEIVER && matches!(mode, NetworkMode::JointEnactment(_)) {
+		if id == RECEIVER && matches!(mode, NetworkMode::Optimistic { .. }) {
 			args.push("--spec-msg-optimistic".into());
 		}
 		if mode == NetworkMode::RelayForks {
@@ -246,6 +271,11 @@ pub(super) async fn spawn_network(
 				let second = if id == SENDER { "eve" } else { SECOND_RECEIVER_COLLATOR };
 				return p.with_collator(|n| n.with_name(second));
 			}
+			if catch_up && id == SENDER {
+				// Eve must import Charlie's blocks before she can author.
+				return p
+					.with_collator(|n| n.with_name("eve").with_keystore_key_types(vec!["gran"]));
+			}
 			match hidden {
 				Some(args) => p.with_collator(|n| {
 					n.with_name(HIDDEN_NODE)
@@ -260,7 +290,8 @@ pub(super) async fn spawn_network(
 	}
 	let config = network
 		.with_global_settings(|settings| {
-			let settings = settings.with_tear_down_on_failure(mode != NetworkMode::Restarts);
+			let settings =
+				settings.with_tear_down_on_failure(mode != NetworkMode::Restarts && !catch_up);
 			match std::env::var("ZOMBIENET_SDK_BASE_DIR") {
 				Ok(val) => settings.with_base_dir(val),
 				_ => settings,
@@ -272,6 +303,9 @@ pub(super) async fn spawn_network(
 			anyhow!("config errs: {errs}")
 		})?;
 	let network = initialize_network(config).await?;
+	if catch_up {
+		return Ok(network);
+	}
 	let relay = client(&network, "alice").await?;
 	// Each registered parachain already has a dedicated core after the two extra genesis cores.
 	assign_cores(&relay, SENDER, vec![0]).await?;

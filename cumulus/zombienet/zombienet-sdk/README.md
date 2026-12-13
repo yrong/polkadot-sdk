@@ -37,3 +37,18 @@ and checks that both V3 candidate hashes appear in the same finalized relay bloc
 In `target/spec-msg-e2e/spec_msg_v3_joint_enactment.log`, look for `Joint enactment`.
 The preceding lines show the matching root and the two candidate hashes. The last check
 follows the tagged XCM to successful execution on the receiver.
+
+## Demonstrate catch-up recovery
+
+Build `malus` as above, then run:
+
+```sh
+bash cumulus/zombienet/zombienet-sdk/run-spec-msg.sh spec_msg_v3_catch_up_recovery
+```
+
+Validators withhold the sender until both candidates time out. A second sender collator, Eve,
+then catches up, the original collator stops, and Eve resubmits the same sealed blocks. The
+receiver retries its own sealed block against the included root.
+
+In `target/spec-msg-e2e/spec_msg_v3_catch_up_recovery.log`, look for `Eve resubmitted sender head`
+and `Receiver retry included`. The last lines show both XCMs executing on the receiver.

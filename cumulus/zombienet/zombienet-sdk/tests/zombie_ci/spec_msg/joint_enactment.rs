@@ -1,7 +1,7 @@
 // Copyright (C) Parity Technologies (UK) Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A receiver with an availability quorum waits for the sender and enacts in the same relay block.
+//! An optimistic receiver waits for an unavailable sender through release or timeout.
 
 use super::*;
 use cumulus_primitives_spec_messaging_protocol::MessagingInherentData;
@@ -12,10 +12,25 @@ use polkadot_primitives::{
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires native validators, malus and an enactment-capable relay"]
 async fn spec_msg_v3_joint_enactment() -> anyhow::Result<()> {
+	optimistic_delivery(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires native validators, malus and an enactment-capable relay"]
+async fn spec_msg_v3_catch_up_recovery() -> anyhow::Result<()> {
+	optimistic_delivery(true).await
+}
+
+struct PendingPair {
+	provider: CandidateReceiptV2,
+	dependent: CandidateReceiptV2,
+}
+
+async fn optimistic_delivery(catch_up: bool) -> anyhow::Result<()> {
 	init_logger();
 	let control = tempfile::tempdir()?;
 	let gate = control.path().join("withhold");
-	let network = spawn_network(NetworkMode::JointEnactment(gate.clone())).await?;
+	let network = spawn_network(NetworkMode::Optimistic { gate: gate.clone(), catch_up }).await?;
 	let test = async {
 		let (relay, sender, receiver) = clients(&network).await?;
 		anyhow::ensure!(
@@ -23,6 +38,9 @@ async fn spec_msg_v3_joint_enactment() -> anyhow::Result<()> {
 			"unexpected HRMP channel"
 		);
 		open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
+		if catch_up {
+			network.get_node("eve")?.pause().await?;
+		}
 		// Optimistic consumption starts only after the sender has an included root.
 		send_and_follow(&relay, &sender, &receiver).await?;
 		let mut best = relay.blocks().subscribe_best().await?;
@@ -42,8 +60,12 @@ async fn spec_msg_v3_joint_enactment() -> anyhow::Result<()> {
 		};
 		log::info!("Withholding {SENDER} beyond {baseline:?} for XCM {:?}", H256::from(topic));
 
-		let (checkpoint, provider, dependent) = loop {
-			let block = best.next().await.ok_or_else(|| anyhow!("relay best stream ended"))??;
+		// Catch-up can wait for a canonical checkpoint. Joint enactment must release before
+		// timeout.
+		let blocks = if catch_up { &mut finalized } else { &mut best };
+		let (checkpoint, pair) = loop {
+			let block =
+				blocks.next().await.ok_or_else(|| anyhow!("relay block stream ended"))??;
 			if block.number() <= arm.number() {
 				continue;
 			}
@@ -66,17 +88,21 @@ async fn spec_msg_v3_joint_enactment() -> anyhow::Result<()> {
 				included_root(&relay, at).await? == baseline,
 				"sender advanced before release"
 			);
-			if let Some((provider, dependent)) =
-				waiting_pair(&relay, at, &sender, &receiver, packet).await?
-			{
+			if let Some(pair) = waiting_pair(&relay, at, &sender, &receiver, packet).await? {
 				log::info!(
-					"Relay #{} {at:?}: provider {provider:?} unavailable, \
-					 dependent {dependent:?} has quorum",
-					block.number()
+					"Relay #{} {at:?}: provider {:?} unavailable, \
+					 dependent {:?} has quorum",
+					block.number(),
+					pair.provider.hash(),
+					pair.dependent.hash()
 				);
-				break (block, provider, dependent);
+				break (block, pair);
 			}
 		};
+		if catch_up {
+			return recover(&network, &relay, &gate, pair, finalized, ids).await;
+		}
+		let (provider, dependent) = (pair.provider.hash(), pair.dependent.hash());
 		std::fs::remove_file(&gate)?;
 
 		loop {
@@ -136,9 +162,10 @@ async fn spec_msg_v3_joint_enactment() -> anyhow::Result<()> {
 		}
 		Err(anyhow!("receiver finality ended"))
 	};
-	let result = tokio::time::timeout(Duration::from_secs(600), test).await;
+	let minutes = if catch_up { 15 } else { 10 };
+	let result = tokio::time::timeout(Duration::from_secs(minutes * 60), test).await;
 	network.destroy().await?;
-	result.map_err(|_| anyhow!("joint enactment exceeded ten minutes"))?
+	result.map_err(|_| anyhow!("optimistic delivery exceeded {minutes} minutes"))?
 }
 
 async fn included_root(
@@ -173,7 +200,7 @@ async fn waiting_pair(
 	sender: &OnlineClient<PolkadotConfig>,
 	receiver: &OnlineClient<PolkadotConfig>,
 	packet: &[u8],
-) -> anyhow::Result<Option<(CandidateHash, CandidateHash)>> {
+) -> anyhow::Result<Option<PendingPair>> {
 	let pending = |para: u32| async move {
 		call_at::<Vec<CommittedCandidateReceiptV2>>(
 			relay,
@@ -227,7 +254,10 @@ async fn waiting_pair(
 			.await?;
 			anyhow::ensure!(!window.contains(required), "dependency already included");
 			log::info!("Receiver Requires matches pending sender Provides {required:?}");
-			return Ok(Some((provider.hash(), dependent.hash())));
+			return Ok(Some(PendingPair {
+				provider: provider.to_plain(),
+				dependent: dependent.to_plain(),
+			}));
 		}
 	}
 	Ok(None)
@@ -265,4 +295,159 @@ async fn contains_packet(
 		}
 	}
 	Ok(false)
+}
+
+/// Both candidates must time out on the finalized branch before the replacement takes over.
+async fn recover(
+	network: &Network<LocalFileSystem>,
+	relay: &OnlineClient<PolkadotConfig>,
+	gate: &std::path::Path,
+	pair: PendingPair,
+	mut finalized: StreamOfResults<Block<PolkadotConfig, OnlineClient<PolkadotConfig>>>,
+	mut ids: Vec<Vec<u8>>,
+) -> anyhow::Result<()> {
+	use self::subxt::ext::subxt_rpcs::rpc_params;
+
+	let receiver_node = network.get_node(RECEIVER_COLLATOR)?;
+	receiver_node.pause().await?;
+	let mut pending = BTreeSet::from([pair.provider.hash(), pair.dependent.hash()]);
+	while !pending.is_empty() {
+		let block = finalized.next().await.ok_or_else(|| anyhow!("relay finality ended"))??;
+		for event in block.events().await?.iter() {
+			let event = event?;
+			if event.pallet_name() != "ParaInclusion" ||
+				!matches!(event.variant_name(), "CandidateIncluded" | "CandidateTimedOut")
+			{
+				continue;
+			}
+			let hash = CandidateReceiptV2::<H256>::decode(&mut event.field_bytes())?.hash();
+			if pending.remove(&hash) {
+				anyhow::ensure!(
+					event.variant_name() == "CandidateTimedOut",
+					"{hash:?} enacted before timeout"
+				);
+				log::info!("{hash:?} timed out at finalized relay #{}", block.number());
+			}
+		}
+	}
+
+	let replacement = network.get_node("eve")?;
+	replacement.resume().await?;
+	replacement.restart(None).await?;
+	let sender = client(network, "eve").await?;
+	let rpc = replacement.rpc().await?;
+	let head = pair.provider.descriptor.para_head();
+	wait_for("Eve to import the withheld sender bundle", || async {
+		let block: Option<serde_json::Value> =
+			rpc.request("chain_getBlock", rpc_params![head]).await?;
+		Ok(block.is_some())
+	})
+	.await?;
+	let public = format!("0x{}", hex::encode(dev::eve().public_key().0));
+	let has_key: bool = rpc.request("author_hasKey", rpc_params![&public, "aura"]).await?;
+	anyhow::ensure!(!has_key, "Eve could author before catching up");
+	network.get_node(SENDER_COLLATOR)?.pause().await?;
+	// Charlie may have retried during sync. No receipt from Charlie may enact on release, so also
+	// outlast the candidates that are not backed yet.
+	let paused = relay.blocks().at(best_hash(relay).await?).await?.number();
+	let lookahead: u32 = call_at(relay, None, "ParachainHost_scheduling_lookahead", &[]).await?;
+	wait_for("Charlie's last sender candidate to expire", || async {
+		let best = relay.blocks().at(best_hash(relay).await?).await?;
+		let queue: Vec<CommittedCandidateReceiptV2> = call_at(
+			relay,
+			Some(best.hash()),
+			"ParachainHost_candidates_pending_availability",
+			&ParaId::from(SENDER).encode(),
+		)
+		.await?;
+		Ok(best.number() > paused + lookahead && queue.is_empty())
+	})
+	.await?;
+	let stopped = relay.blocks().at(best_hash(relay).await?).await?.number();
+	let tip = sender.blocks().at(best_hash(&sender).await?).await?;
+	anyhow::ensure!(finalized_number(&sender).await? < tip.number(), "no unfinalized suffix");
+	log::info!("Charlie stopped. Eve caught up to #{} {:?}", tip.number(), tip.hash());
+	std::fs::remove_file(gate)?;
+	let _: () = rpc.request("author_insertKey", rpc_params!["aura", "//Eve", public]).await?;
+
+	'resubmitted: loop {
+		let block = finalized.next().await.ok_or_else(|| anyhow!("relay finality ended"))??;
+		for event in block.events().await?.iter() {
+			let event = event?;
+			if event.pallet_name() != "ParaInclusion" || event.variant_name() != "CandidateIncluded"
+			{
+				continue;
+			}
+			let receipt = CandidateReceiptV2::<H256>::decode(&mut event.field_bytes())?;
+			let retry = &receipt.descriptor;
+			if retry.para_id() == SENDER.into() && retry.para_head() == head {
+				let scheduled = relay.blocks().at(retry.scheduling_parent()).await?;
+				anyhow::ensure!(
+					scheduled.number() >= stopped &&
+						retry.relay_parent() == pair.provider.descriptor.relay_parent(),
+					"sender head did not come from the replacement's retry"
+				);
+				log::info!(
+					"Eve resubmitted sender head {head:?}, included at finalized relay #{}",
+					block.number()
+				);
+				break 'resubmitted;
+			}
+		}
+	}
+	// A fresh send proves the replacement can author on the recovered suffix.
+	let (fresh, more) = submit_sudo(&sender, send_xcm_to(RECEIVER), true).await?;
+	anyhow::ensure!(more.len() == 1, "expected one fresh XCM");
+	ids.extend(more);
+	let actual: H256 = rpc.request("chain_getBlockHash", rpc_params![tip.number()]).await?;
+	anyhow::ensure!(
+		actual == tip.hash() && sender.blocks().at(fresh).await?.number() > tip.number(),
+		"replacement did not preserve the caught-up sender suffix"
+	);
+	let newest = included_root(relay, relay.blocks().at_latest().await?.hash()).await?;
+	log::info!("Eve finalized the caught-up suffix and published {newest:?}");
+
+	let mut blocks = relay.blocks().subscribe_finalized().await?;
+	receiver_node.resume().await?;
+	let receiver = client(network, RECEIVER_COLLATOR).await?;
+	let deliveries = receiver.blocks().subscribe_finalized().await?;
+	let offset = call_at(&receiver, None, "RelayParentOffsetApi_relay_parent_offset", &[]).await?;
+	let original = &pair.dependent.descriptor;
+	let mut retries = BTreeSet::new();
+	loop {
+		let block = blocks.next().await.ok_or_else(|| anyhow!("relay finality ended"))??;
+		for read in backed_reads(relay, &block, offset).await? {
+			let descriptor = &read.receipt.descriptor;
+			if descriptor.para_head() == original.para_head() &&
+				descriptor.relay_parent() == original.relay_parent() &&
+				descriptor.scheduling_parent() != original.scheduling_parent()
+			{
+				log::info!(
+					"Receiver retried sealed head {:?} with included root {:?}",
+					original.para_head(),
+					read.required
+				);
+				retries.insert(read.receipt.hash());
+			}
+		}
+		for event in block.events().await?.iter() {
+			let event = event?;
+			if event.pallet_name() != "ParaInclusion" || event.variant_name() != "CandidateIncluded"
+			{
+				continue;
+			}
+			let receipt = CandidateReceiptV2::<H256>::decode(&mut event.field_bytes())?;
+			if receipt.descriptor.para_id() == RECEIVER.into() &&
+				receipt.descriptor.para_head() == original.para_head()
+			{
+				anyhow::ensure!(
+					retries.contains(&receipt.hash()),
+					"included head without a verified retry"
+				);
+				log::info!("Receiver retry included at finalized relay #{}", block.number());
+				let routes = ids.into_iter().map(|id| (id, (SENDER, RECEIVER))).collect();
+				return check_destination(deliveries, RECEIVER, &routes).await;
+			}
+		}
+	}
 }
