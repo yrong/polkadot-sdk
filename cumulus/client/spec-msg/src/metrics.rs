@@ -8,7 +8,8 @@
 //! age starts when this process observes it. Gauges await historical backfill when needed.
 //! Missing payloads or malformed known variants withdraw delivery metrics until restart.
 //!
-//! Confirmation percentage per node and recipient, excluding idle traffic.
+//! Observed confirmation percentage per node and recipient, excluding idle traffic.
+//! The counter misses messages first acknowledged by the ACK that retires a lane.
 //! Use totals: confirmation rates can exceed send rates while draining backlog.
 //!
 //! ```promql
