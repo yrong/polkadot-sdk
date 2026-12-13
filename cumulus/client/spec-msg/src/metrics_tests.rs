@@ -8,7 +8,7 @@ use crate::{
 	tests::{
 		ack, channel, frontier_at, import, messages, ArchiveTransport, Model, TestArchive, TestPeer,
 	},
-	Budget, MemoryStore, Metrics, Receiver, SourceWants, Transport,
+	ArchiveError, Budget, MemoryStore, Metrics, Receiver, SourceWants, Transport,
 };
 use codec::Encode;
 use cumulus_primitives_core::ParaId;
@@ -314,6 +314,43 @@ fn backfilled_startup_backlog_updates_gauges_but_not_counters() {
 }
 
 #[test]
+fn delivery_resumes_after_backfill_without_recounting_sends() -> Result<(), ArchiveError> {
+	let (registry, metrics) = metrics();
+	let mut archive = archive(Arc::new(MemoryStore::default()), metrics);
+	let (a, b) = (channel(2001), channel(2002));
+	let leaves = vec![data(1), data(2), data(3)];
+	let marks = BTreeMap::from([(a, 0), (b, 0)]);
+	import(
+		&mut archive,
+		&mut Model::default(),
+		1,
+		vec![(a, leaves[..1].to_vec()), (b, vec![data(4)])],
+	);
+	archive.retain_at(1, Some(&marks), 0, 100)?;
+	delivery(&registry, 1, 0, 1);
+
+	let frontiers = vec![(a, frontier_at(&leaves, 3)), (b, frontier_at(&[data(4)], 1))];
+	archive.seed(10, 9, 10, 0, frontiers, None, Some(&marks))?;
+	archive.retain_at(10, Some(&marks), 0, 110)?;
+	assert_eq!(sample(&registry, "messages_pending", &[("recipient", "2002")]), Some(1.0));
+	assert_eq!(sample(&registry, "messages_sent_total", &[("recipient", "2001")]), Some(1.0));
+	for metric in ["messages_pending", "oldest_pending_timestamp_seconds"] {
+		assert_eq!(sample(&registry, metric, &[("recipient", "2001")]), None);
+	}
+
+	archive.backfill(a, 0, &MmrFrontier::new(), &leaves)?;
+	for now in [120, 130] {
+		archive.retain_at(10, Some(&marks), 0, now)?;
+		delivery(&registry, 3, 0, 3);
+	}
+	assert_eq!(
+		sample(&registry, "oldest_pending_timestamp_seconds", &[("recipient", "2001")]),
+		Some(100.0),
+	);
+	Ok(())
+}
+
+#[test]
 fn unknown_variants_are_ignored_in_startup_backlog_and_new_sends() {
 	for unknown in [vec![2], vec![0xff, 1, 2]] {
 		let (registry, metrics) = metrics();
@@ -347,12 +384,12 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 			fetch.finish("success");
 		};
 		no_delivery(&registry);
-		tracker.observe([], None, 0, |_| Some(0), |_, _| None);
+		tracker.observe([], None, 0, |_| 0..0, |_, _| None);
 		tracker.observe(
 			[(a, 2), (b, 1)],
 			Some(&BTreeMap::from([(a, 1), (b, 0)])),
 			100,
-			|_| Some(0),
+			|_| 0..0,
 			|_, _| Some(data(1)),
 		);
 		delivery(&registry, 2, 1, 1);
@@ -365,7 +402,7 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 			[(a, 3), (b, 2)],
 			Some(&BTreeMap::from([(a, 2), (b, 0)])),
 			110,
-			|_| Some(0),
+			|_| 0..0,
 			|stream, _| if *stream == b { payload.clone() } else { Some(data(1)) },
 		);
 		no_delivery(&registry);
@@ -373,7 +410,7 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 			[(a, 4), (b, 3), (c, 1)],
 			None,
 			120,
-			|_| Some(0),
+			|_| 0..0,
 			|_, _| panic!("withdrawn delivery tracking must not read further payloads"),
 		);
 		no_delivery(&registry);
@@ -387,13 +424,13 @@ fn incomplete_delivery_is_withdrawn_until_restart_without_disabling_fetch_metric
 		let mut restarted =
 			restarted_metrics.delivery().expect("registered metrics enable delivery; qed");
 		no_delivery(&restarted_registry);
-		restarted.observe([(a, 4), (b, 3), (c, 1)], None, 130, |_| Some(0), |_, _| Some(data(1)));
+		restarted.observe([(a, 4), (b, 3), (c, 1)], None, 130, |_| 0..0, |_, _| Some(data(1)));
 		delivery(&restarted_registry, 0, 0, 4);
 		restarted.observe(
 			[(a, 5)],
 			Some(&BTreeMap::from([(a, 5)])),
 			140,
-			|_| Some(0),
+			|_| 0..0,
 			|_, _| Some(data(2)),
 		);
 		delivery(&restarted_registry, 1, 1, 0);
