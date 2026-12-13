@@ -17,6 +17,7 @@
 
 //! The receiver caches verified channel payloads, `Ack` heads and lift proofs per source.
 
+use crate::relay::SourceRoots;
 use cumulus_primitives_spec_messaging::{MmrExtensionProof, MmrFrontier, StreamId, StreamsRoot};
 use cumulus_primitives_spec_messaging_protocol::HeadResponse;
 pub use cumulus_primitives_spec_messaging_protocol::Lift as Binding;
@@ -80,16 +81,17 @@ impl SourcePool {
 		self.roots.back().copied()
 	}
 
-	/// Note `root` as the newest. Bindings under roots that fall out are dropped.
-	pub fn push_root(&mut self, root: StreamsRoot) {
+	/// Keep the entire current snapshot even when the pending chain exceeds the history window.
+	pub fn push_roots(&mut self, roots: &SourceRoots) {
 		self.forgotten = false;
-		if self.newest_root() == Some(root) {
-			return;
+		if self.newest_root() != Some(roots.newest()) {
+			self.reach.clear();
 		}
-		self.roots.retain(|r| *r != root);
-		self.roots.push_back(root);
-		self.reach.clear();
-		while self.roots.len() > ROOTS_KEPT {
+		for root in roots.ordered() {
+			self.roots.retain(|r| r != root);
+			self.roots.push_back(*root);
+		}
+		while self.roots.len() > ROOTS_KEPT.max(1 + roots.pending.len()) {
 			if let Some(old) = self.roots.pop_front() {
 				self.heads.retain(|_, head| head.under != old);
 				for by_root in self.bindings.values_mut() {
