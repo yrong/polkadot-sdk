@@ -340,7 +340,7 @@ where
 
 	/// Enable delivery accounting. Its baseline is the first finalized state observed after
 	/// this call; earlier sends and their confirmations are excluded from the counters together.
-	/// Pending gauges also include the retained backlog from before the baseline.
+	/// Pending gauges also include the backlog from before the baseline.
 	pub fn with_metrics(mut self, metrics: Metrics) -> Self {
 		self.delivery = metrics.delivery();
 		self
@@ -1171,11 +1171,6 @@ where
 				at_finalized.iter().map(|(stream, state)| (*stream, state.leaf_count)),
 				watermarks,
 				now,
-				|stream| {
-					let floors = Floors::read(&self.store, stream);
-					floors.retained_from..floors.available_from
-				},
-				|stream, position| self.store.get(&payload_key(stream, position)),
 			);
 		}
 		if let Some(marks) = watermarks {
