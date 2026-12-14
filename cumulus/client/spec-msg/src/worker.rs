@@ -22,8 +22,10 @@
 //!   state is pruned (warp sync, or spec-msg enabled late), seed the archive at the newest
 //!   finalized block instead: each stream is then served from its leaf count there, until
 //!   [`run_backfill`] backfills what it owes below from the own chain's peers.
-//! - **Finality:** recover across pruned state from a finalized checkpoint, then apply retention
-//!   with the sender runtime's applied ACKs at that block.
+//! - **Finality:** recover across pruned state from a finalized checkpoint, then drop stale forks
+//!   and the payloads that the sender runtime's applied ACKs at that block cover.
+//!
+//! [`run_cleanup`] expires old blocks separately.
 
 use crate::{
 	archive::{Archive, MAX_LEAVES_PER_RESPONSE},
@@ -39,6 +41,7 @@ use cumulus_primitives_spec_messaging::{
 };
 use cumulus_primitives_spec_messaging_protocol::{FetchError, SpecMsgApi};
 use futures::{select, FutureExt, StreamExt};
+use futures_timer::Delay;
 use parking_lot::RwLock;
 use sc_client_api::{Backend, BlockchainEvents, FinalityNotifications, ImportNotifications};
 use sp_api::{ApiExt, ProvideRuntimeApi};
@@ -56,6 +59,8 @@ use std::{
 /// How long block boundaries, and the proof material of streams without a watermark, are kept.
 /// It mirrors relay-chain availability retention.
 pub const SERVING_HORIZON: Duration = Duration::from_secs(25 * 60 * 60);
+
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 fn now() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -378,8 +383,7 @@ where
 	/// Apply retention at `finalized`, if archived.
 	fn retain(&self, finalized: Block::Hash) -> bool {
 		let watermarks = self.watermarks(finalized);
-		let cutoff = now().saturating_sub(SERVING_HORIZON.as_secs());
-		if let Err(e) = self.archive.write().retain(finalized, watermarks.as_ref(), cutoff) {
+		if let Err(e) = self.archive.write().retain(finalized, watermarks.as_ref()) {
 			log::warn!(target: LOG_TARGET, "Archive retention failed: {e:?}");
 			return false;
 		}
@@ -403,6 +407,22 @@ enum Origin<H> {
 /// Whether a runtime call failed because the block's state is gone, e.g. pruned.
 fn state_unavailable(error: &sp_api::ApiError) -> bool {
 	matches!(error, sp_api::ApiError::UnknownBlock(_))
+}
+
+/// Expire old blocks at startup and periodically thereafter. Run on a blocking task because
+/// the archive writes to the store synchronously.
+pub async fn run_cleanup<H, S>(archive: Arc<RwLock<Archive<H, S>>>)
+where
+	H: Encode + Decode + Copy + Eq + std::fmt::Debug,
+	S: ArchiveStore,
+{
+	loop {
+		let cutoff = now().saturating_sub(SERVING_HORIZON.as_secs());
+		if let Err(e) = archive.write().expire(cutoff) {
+			log::warn!(target: LOG_TARGET, "Archive cleanup failed: {e:?}");
+		}
+		Delay::new(CLEANUP_INTERVAL).await;
+	}
 }
 
 /// Fetch missing history from our own peers for a seeded archive.

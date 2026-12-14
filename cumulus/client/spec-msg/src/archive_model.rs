@@ -104,7 +104,7 @@ enum Op {
 	Import { sends: Vec<(StreamId, Vec<Vec<u8>>)>, bad: bool, dt: u64 },
 	/// Reorg to the block at `to`.
 	Rewind { to: u64 },
-	/// Finalize the block at `to` and retain with `marks`, cutting `horizon` before now.
+	/// Finalize the block at `to` with `marks`, then expire what is older than `horizon`.
 	Finalize { to: u64, marks: BTreeMap<StreamId, u64>, horizon: u64 },
 	/// Reopen the archive on the same store.
 	Restart,
@@ -319,7 +319,8 @@ impl Sim {
 				}
 				let cutoff = self.clock.saturating_sub(*horizon);
 				self.archive
-					.retain(self.chain[*to as usize].hash, Some(marks), cutoff)
+					.retain(self.chain[*to as usize].hash, Some(marks))
+					.and_then(|()| self.archive.expire(cutoff))
 					.map_err(|e| format!("[apply] retain at #{to}: {e:?}"))?;
 				self.side.retain(|side| {
 					if side.common >= *to {

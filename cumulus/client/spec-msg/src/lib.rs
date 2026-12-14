@@ -18,7 +18,8 @@
 //! Speculative Messaging node side: the off-chain half that moves payloads between collators.
 //!
 //! - [`Archive`]: the own chain's sends, served under the root a requester names.
-//! - [`run_archiver`]: keeps the archive current through reorgs and retention.
+//! - [`run_archiver`]: keeps the archive current through reorgs and finality.
+//! - [`run_cleanup`]: drops blocks past the [`SERVING_HORIZON`].
 //! - [`fetch_protocol_config`] and [`run_request_handler`]: the fetch protocol, named by
 //!   [`protocol_name`].
 //! - [`fetch()`]: the requester, which verifies each response before accepting it.
@@ -46,7 +47,7 @@ pub use receiver::{Budget, ChainView, Receiver, SourceWants};
 pub use relay::{relay_has_api, NEWEST_INCLUDED_PROVIDES, NEWEST_INCLUDED_PROVIDES_VERSION};
 pub use service::{provider, run_receiver};
 pub use store::{ArchiveStore, AuxArchiveStore, Batch, MemoryStore};
-pub use worker::{run_archiver, run_backfill, SERVING_HORIZON};
+pub use worker::{run_archiver, run_backfill, run_cleanup, SERVING_HORIZON};
 
 /// Log target of this crate.
 pub const LOG_TARGET: &str = "spec-msg";

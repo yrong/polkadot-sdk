@@ -1026,16 +1026,12 @@ where
 		})
 	}
 
-	/// Apply retention at `finalized`: drop boundaries imported before `horizon_cutoff` (never
-	/// `finalized` itself) with their roots, except the root the oldest kept boundary still points
-	/// at; prune each channel below its watermark (none: keep all); keep every other stream from
-	/// the first leaf the oldest kept boundary sent, or else from its head. `watermarks` must be
-	/// read at `finalized`. Only a successful read can retire a channel from backfill.
+	/// Promote the finalized fork and prune acknowledged channel data. Only a successful
+	/// watermark read at `finalized` can retire a channel from backfill.
 	pub fn retain(
 		&mut self,
 		finalized: H,
 		watermarks: Option<&BTreeMap<StreamId, u64>>,
-		horizon_cutoff: u64,
 	) -> Result<(), ArchiveError> {
 		let anchor = self.anchor()?;
 		let top = self.boundary(&finalized).ok_or(ArchiveError::UnknownBlock)?.number;
@@ -1060,16 +1056,32 @@ where
 		for (h, b) in path.into_iter().rev() {
 			self.promote(h, b)?;
 		}
+		let Some(marks) = watermarks else { return Ok(()) };
+		let mut batch = Batch::default();
+		self.clear_backfill(&mut batch, |stream| {
+			matches!(stream, StreamId::Channel { .. }) && !marks.contains_key(stream)
+		})?;
+		for (stream, state) in self.state_at(&finalized).ok_or(ArchiveError::UnknownBlock)? {
+			if let (StreamId::Channel { .. }, Some(&mark)) = (stream, marks.get(&stream)) {
+				self.raise_floor(&mut batch, &stream, mark.min(state.leaf_count))?;
+			}
+		}
+		self.store.commit(batch).map_err(ArchiveError::Store)
+	}
+
+	/// Expire finalized history by import time, keeping the latest finalized block and
+	/// the state needed to serve the oldest remaining block.
+	pub fn expire(&mut self, cutoff: u64) -> Result<(), ArchiveError> {
+		let Some(anchor) = self.anchor()? else { return Ok(()) };
 		let mut oldest = self.load::<u64>(&oldest_key())?.ok_or(ArchiveError::UnknownBlock)?;
 		let mut batch = Batch::default();
 
-		// Drop boundaries past the horizon, oldest first.
 		let mut dropped_states = Vec::new();
-		while oldest < top {
+		let (oldest_hash, oldest_boundary) = loop {
 			let hash = self.canon(oldest).ok_or(ArchiveError::UnknownBlock)?;
 			let boundary = self.boundary(&hash).ok_or(ArchiveError::UnknownBlock)?;
-			if boundary.imported_at >= horizon_cutoff {
-				break;
+			if oldest == anchor.number || boundary.imported_at >= cutoff {
+				break (hash, boundary);
 			}
 			batch.delete.push(boundary_key(&hash));
 			batch.delete.push(canon_key(oldest));
@@ -1077,10 +1089,12 @@ where
 				dropped_states.push(at);
 			}
 			oldest += 1;
+		};
+		if batch.delete.is_empty() {
+			return Ok(());
 		}
+
 		// An idle block can still need the last expired block's state and root.
-		let oldest_hash = self.canon(oldest).ok_or(ArchiveError::UnknownBlock)?;
-		let oldest_boundary = self.boundary(&oldest_hash).ok_or(ArchiveError::UnknownBlock)?;
 		let mut removed = BTreeMap::<Hash, Vec<H>>::new();
 		for hash in dropped_states {
 			if Some(hash) == oldest_boundary.state_at {
@@ -1094,48 +1108,18 @@ where
 		batch.insert.push((oldest_key(), oldest.encode()));
 		self.remove_occurrences(&mut batch, removed)?;
 
-		// Raise the floors, in the same batch: the parent of the oldest kept block is read here,
-		// before its boundary goes.
-		let kept = self.state_at(&oldest_hash).ok_or(ArchiveError::UnknownBlock)?;
-		let before = if oldest_boundary.state_at == Some(oldest_hash) {
-			match self.load::<Boundary<H>>(&boundary_key(&oldest_boundary.parent))? {
-				Some(_) => {
-					self.state_at(&oldest_boundary.parent).ok_or(ArchiveError::UnknownBlock)?
-				},
-				None => BTreeMap::new(),
-			}
-		} else {
-			BTreeMap::new()
-		};
-		let at_finalized = self.state_at(&finalized).ok_or(ArchiveError::UnknownBlock)?;
-		if let Some(marks) = watermarks {
-			self.clear_backfill(&mut batch, |stream| {
-				matches!(stream, StreamId::Channel { .. }) && !marks.contains_key(stream)
-			})?;
-		}
-		for (stream, state) in &at_finalized {
-			let count = |streams: &BTreeMap<StreamId, StreamState<H>>| {
-				streams.get(stream).map_or(0, |s| s.leaf_count)
-			};
-			let target = match stream {
-				StreamId::Channel { .. } => {
-					let Some(&mark) = watermarks.and_then(|marks| marks.get(stream)) else {
-						continue;
+		// Keep every register the oldest retained block wrote, or just the head it inherited.
+		if let Some(at) = oldest_boundary.state_at {
+			let state = self.block_state(&at).ok_or(ArchiveError::UnknownBlock)?;
+			for (stream, state) in state.streams {
+				if let StreamId::Ack { .. } = stream {
+					let target = match state.owners.last() {
+						Some(&(first, writer)) if writer == oldest_hash => first,
+						_ => state.leaf_count.saturating_sub(1),
 					};
-					mark.min(state.leaf_count)
-				},
-				// The head under the oldest kept root stays servable, with the frontier before it,
-				// and so does every leaf a kept block sent.
-				StreamId::Ack { .. } => {
-					let head = count(&kept).saturating_sub(1);
-					if oldest_boundary.state_at == Some(oldest_hash) {
-						count(&before).min(head)
-					} else {
-						head
-					}
-				},
-			};
-			self.raise_floor(&mut batch, stream, target)?;
+					self.raise_floor(&mut batch, &stream, target)?;
+				}
+			}
 		}
 		self.store.commit(batch).map_err(ArchiveError::Store)
 	}

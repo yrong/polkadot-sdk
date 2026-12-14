@@ -26,7 +26,7 @@ use crate::common::{
 	ConstructNodeRuntimeApi, NodeBlock,
 };
 use cumulus_client_spec_msg::{
-	fetch_protocol_config, protocol_name, run_archiver, run_backfill, run_receiver,
+	fetch_protocol_config, protocol_name, run_archiver, run_backfill, run_cleanup, run_receiver,
 	run_request_handler, Archive, AuxArchiveStore, Budget, NetworkTransport, Receiver, Transport,
 };
 use cumulus_primitives_core::ParaId;
@@ -69,7 +69,7 @@ pub(crate) async fn register_protocol<Block: NodeBlock, Net: NetworkBackend<Bloc
 	Ok((name, requests))
 }
 
-/// Spawn the archiver and the request handler and, on a collator, the receiver.
+/// Spawn the archive tasks and the request handler and, on a collator, the receiver.
 pub(crate) fn start<Block, RuntimeApi>(
 	config: &SpecMsgConfig,
 	client: Arc<ParachainClient<Block, RuntimeApi>>,
@@ -104,6 +104,7 @@ where
 		Some("spec-msg"),
 		run_archiver::<Block, _, _>(client.clone(), backend.clone(), archive.clone()),
 	);
+	spawner.spawn_blocking("spec-msg-cleanup", Some("spec-msg"), run_cleanup(archive.clone()));
 	spawner.spawn(
 		"spec-msg-backfill",
 		Some("spec-msg"),

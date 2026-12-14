@@ -227,7 +227,7 @@ fn a_delayed_backfill_cannot_restore_a_confirmed_prefix() {
 	let root_b = b.send(&sends);
 	archive.import_block(21, 10, 11, 0, sends, Some(root_b)).unwrap();
 	let sent = &base.0[&stream];
-	archive.retain(10, Some(&[(stream, 3)].into()), 0).unwrap();
+	archive.retain(10, Some(&[(stream, 3)].into())).unwrap();
 	assert_eq!(
 		archive.backfill(stream, 0, &frontier_at(sent, 0), sent),
 		Err(ArchiveError::Diverged)
@@ -256,7 +256,7 @@ fn an_unreadable_floor_keeps_a_seeded_stream_pending() {
 	archive.seed(10, 9, 10, 0, frontiers, None, None).unwrap();
 	let archive = RwLock::new(archive);
 	let transport = rotating(vec![honest(&full)]);
-	archive.write().retain(10, Some(&[(stream, 2)].into()), 0).unwrap();
+	archive.write().retain(10, Some(&[(stream, 2)].into())).unwrap();
 	let mut key = b"spec-msg/archive/v2/f".to_vec();
 	key.extend(stream.encode());
 	let saved = store.get(&key).unwrap();
@@ -285,7 +285,7 @@ fn a_round_backfills_each_seeded_stream_from_own_peers() {
 	// Lane 1 has no applied ACK and needs all five leaves. Lane 3 is fully acknowledged.
 	seeded
 		.write()
-		.retain(10, Some(&[(channel(1), 0), (channel(3), 2)].into()), 0)
+		.retain(10, Some(&[(channel(1), 0), (channel(3), 2)].into()))
 		.unwrap();
 	futures::executor::block_on(backfill(&seeded, &10, 2000.into(), &transport));
 	let seeded = seeded.read();
@@ -335,7 +335,7 @@ fn backfill_resumes_from_the_last_verified_batch_after_restart() -> Result<(), A
 	let store = Arc::new(MemoryStore::default());
 	let mut archive = TestArchive::open(store.clone());
 	archive.seed(10, 9, 10, 0, vec![(stream, frontier)], Some(root), None)?;
-	archive.retain(10, Some(&[(stream, 1)].into()), 0)?;
+	archive.retain(10, Some(&[(stream, 1)].into()))?;
 	let archive = RwLock::new(archive);
 	futures::executor::block_on(backfill(&archive, &10, 2000.into(), &transport));
 	drop(archive);
@@ -365,7 +365,7 @@ fn a_round_backfills_from_the_lowest_leaf_its_peers_kept() {
 	};
 	let transport = rotating(vec![pruned(4), pruned(3)]);
 	let seeded = RwLock::new(seeded);
-	seeded.write().retain(10, Some(&[(channel(1), 1)].into()), 0).unwrap();
+	seeded.write().retain(10, Some(&[(channel(1), 1)].into())).unwrap();
 	futures::executor::block_on(backfill(&seeded, &10, 2000.into(), &transport));
 
 	assert!(seeded.read().backfill_pending().contains(&channel(1)));
@@ -425,7 +425,7 @@ fn replacing_a_checkpoint_removes_unreachable_rows() -> Result<(), ArchiveError>
 	let seed = |archive: &mut TestArchive, up_to| {
 		let marks = [(stream, up_to)].into();
 		archive.seed(3, 2, 3, 0, vec![(stream, frontier.clone())], Some(root), Some(&marks))?;
-		archive.retain(3, Some(&marks), 0)
+		archive.retain(3, Some(&marks))
 	};
 
 	let fresh = Arc::new(MemoryStore::default());
@@ -437,28 +437,29 @@ fn replacing_a_checkpoint_removes_unreachable_rows() -> Result<(), ArchiveError>
 		let mut archive = TestArchive::open(store.clone());
 		let mut model = Model::default();
 		import(&mut archive, &mut model, 1, vec![(stream, leaves[..5].to_vec())]);
-		archive.retain(1, Some(&[(stream, 0)].into()), 0)?;
+		archive.retain(1, Some(&[(stream, 0)].into()))?;
 		if up_to == 0 {
 			// Only the idle child still points to the first block's state at replacement.
 			archive.import_block(2, 1, 2, 1, vec![], None)?;
-			archive.retain(2, None, 1)?;
+			archive.retain(2, None)?;
+			archive.expire(1)?;
 		}
 		seed(&mut archive, up_to)?;
 		let mut archive = TestArchive::open(store.clone());
 		if up_to == 0 {
 			let held =
 				|i: usize| store.keys().iter().any(|k| store.get(k).as_ref() == Some(&leaves[i]));
-			archive.retain(3, Some(&[(stream, 1)].into()), 0)?;
+			archive.retain(3, Some(&[(stream, 1)].into()))?;
 			assert!((0..5).all(|i| !held(i)));
 			archive.backfill(stream, 1, &frontier_at(&leaves, 1), &leaves[1..6])?;
 			assert_eq!(
 				served(&archive, &messages(stream, 1, root, u32::MAX)),
 				Ok(leaves[1..6].to_vec())
 			);
-			archive.retain(3, Some(&[(stream, 6)].into()), 0)?;
+			archive.retain(3, Some(&[(stream, 6)].into()))?;
 		} else if up_to == 1 {
 			// The lane retires before backfill completes.
-			archive.retain(3, Some(&BTreeMap::new()), 0)?;
+			archive.retain(3, Some(&BTreeMap::new()))?;
 		} else {
 			archive.backfill_done(&stream)?;
 		}
@@ -486,7 +487,7 @@ fn a_new_checkpoint_replaces_forks_atomically_and_resumes_backfill() {
 	let unchanged = channel(3);
 	let mut before = Model::default();
 	let old_root = import(&mut archive, &mut before, 1, vec![(unchanged, payloads(3, 2))]);
-	archive.retain(1, None, 0).unwrap();
+	archive.retain(1, None).unwrap();
 	let sends = vec![(stream, payloads(1, 5)), (ack(2), payloads(2, 3))];
 	assert_eq!(import(&mut archive, &mut before.clone(), 2, sends), root);
 	let sibling = vec![(stream, payloads(4, 1))];
@@ -591,7 +592,7 @@ fn every_refusal_is_typed() {
 	);
 
 	// Finalize block 2 with the receiver confirmed up to 5: the floor is 5.
-	archive.retain(2, Some(&BTreeMap::from([(a, 5)])), 0).unwrap();
+	archive.retain(2, Some(&BTreeMap::from([(a, 5)]))).unwrap();
 	let lowest = MessagePosition(5);
 	assert_eq!(
 		archive.serve_messages(&messages(a, 3, root2, u32::MAX), u32::MAX),
@@ -841,11 +842,11 @@ fn sibling_roots_remain_servable_until_sender_finality() {
 
 	assert_eq!(served(&archive, &messages(stream, 3, root_a, 0)), Err(FetchError::BeyondHead));
 	let watermarks = BTreeMap::new();
-	archive.retain(1, Some(&watermarks), 0).unwrap();
+	archive.retain(1, Some(&watermarks)).unwrap();
 	assert_eq!(served(&archive, &req_a), Ok(red));
 	assert_eq!(served(&archive, &req_b), Ok(blue.clone()));
 
-	archive.retain(12, Some(&watermarks), 0).unwrap();
+	archive.retain(12, Some(&watermarks)).unwrap();
 	assert_eq!(served(&archive, &req_a), Err(FetchError::UnknownRoot));
 	assert_eq!(served(&archive, &req_b), Ok(blue));
 }
@@ -868,7 +869,7 @@ fn finality_preserves_a_root_with_a_surviving_writer_after_restart() {
 	assert_eq!(store.len(), keys);
 	let mut archive = TestArchive::open(store.clone());
 	assert_eq!(served(&archive, &req), Ok(payloads(2, 4)));
-	archive.retain(12, Some(&BTreeMap::new()), 0).unwrap();
+	archive.retain(12, Some(&BTreeMap::new())).unwrap();
 	let archive = TestArchive::open(store);
 	assert!(!archive.contains(&2));
 	assert_eq!(served(&archive, &req), Ok(payloads(2, 4)));
@@ -933,7 +934,7 @@ fn a_sibling_import_retries_without_losing_the_first_child() {
 
 	*store.unreadable_key.lock() = None;
 	archive.import_block(12, 1, 2, 0, sends, Some(sibling)).unwrap();
-	archive.retain(12, Some(&BTreeMap::new()), 0).unwrap();
+	archive.retain(12, Some(&BTreeMap::new())).unwrap();
 	assert_eq!(served(&archive, &head(stream, first)), Err(FetchError::UnknownRoot));
 	assert_eq!(served(&archive, &head(stream, sibling)), Ok(payloads(3, 1)));
 }
@@ -960,7 +961,7 @@ fn a_finality_jump_resumes_after_a_rejected_promotion() {
 	let descendant = main.send(&sends);
 	archive.import_block(14, 13, 4, 0, sends, Some(descendant)).unwrap();
 	*store.writes_before_failure.lock() = Some(1);
-	assert!(matches!(archive.retain(13, Some(&BTreeMap::new()), 0), Err(ArchiveError::Store(_))));
+	assert!(matches!(archive.retain(13, Some(&BTreeMap::new())), Err(ArchiveError::Store(_))));
 	let mut archive = Archive::open(store.clone());
 	assert_eq!(archive.anchor().unwrap().unwrap().hash, 1);
 	for (root, bytes) in
@@ -969,7 +970,7 @@ fn a_finality_jump_resumes_after_a_rejected_promotion() {
 		assert_eq!(served(&archive, &messages(stream, 3, root, u32::MAX)), Ok(bytes));
 	}
 	*store.writes_before_failure.lock() = Some(1);
-	assert!(matches!(archive.retain(13, Some(&BTreeMap::new()), 0), Err(ArchiveError::Store(_))));
+	assert!(matches!(archive.retain(13, Some(&BTreeMap::new())), Err(ArchiveError::Store(_))));
 	let mut archive = Archive::open(store);
 	assert_eq!(archive.anchor().unwrap().unwrap().hash, 12);
 	for root in [losing, losing_child, other_root] {
@@ -979,8 +980,8 @@ fn a_finality_jump_resumes_after_a_rejected_promotion() {
 		served(&archive, &messages(stream, 0, descendant, u32::MAX)),
 		Ok(main.0[&stream].clone())
 	);
-	archive.retain(13, Some(&BTreeMap::new()), 0).unwrap();
-	archive.retain(1, Some(&BTreeMap::new()), 0).unwrap();
+	archive.retain(13, Some(&BTreeMap::new())).unwrap();
+	archive.retain(1, Some(&BTreeMap::new())).unwrap();
 	assert_eq!(archive.anchor().unwrap().unwrap().hash, 13);
 }
 
@@ -1076,11 +1077,13 @@ fn older_writer_pages_serve_both_forks_until_finality() {
 		check(&archive, fork);
 	}
 	let marks = BTreeMap::from([(active, 2)]);
-	archive.retain(130, Some(&marks), 30).unwrap();
+	archive.retain(130, Some(&marks)).unwrap();
+	archive.expire(30).unwrap();
 	assert_eq!(served(&archive, &head(active, forks[0].root())), Err(FetchError::UnknownRoot));
 	let mut archive = TestArchive::open(store.clone());
 	check(&archive, &forks[1]);
-	archive.retain(167, Some(&marks), 67).unwrap();
+	archive.retain(167, Some(&marks)).unwrap();
+	archive.expire(67).unwrap();
 	let archive = TestArchive::open(store.clone());
 	check(&archive, &forks[1]);
 	assert_eq!(
@@ -1134,6 +1137,29 @@ fn the_archive_resumes_after_a_restart() {
 }
 
 #[test]
+fn failed_cleanup_can_retry_after_finality_advances() {
+	let store = Arc::new(ObservedStore::default());
+	let mut archive = Archive::open(store.clone());
+	let mut model = Model::default();
+	let stream = ack(2000);
+	let first = import(&mut archive, &mut model, 1, vec![(stream, payloads(1, 1))]);
+	archive.retain(1, None).unwrap();
+	import(&mut archive, &mut model, 2, vec![(stream, payloads(2, 1))]);
+	archive.retain(2, None).unwrap();
+
+	*store.writes_before_failure.lock() = Some(0);
+	assert!(matches!(archive.expire(1), Err(ArchiveError::Store(_))));
+	assert_eq!(served(&archive, &head(stream, first)), Ok(payloads(1, 1)));
+
+	let latest = import(&mut archive, &mut model, 3, vec![(stream, payloads(3, 2))]);
+	archive.retain(3, None).unwrap();
+	assert_eq!(served(&archive, &head(stream, latest)), Ok(payloads(3, 2)[1..].to_vec()));
+	archive.expire(1).unwrap();
+	assert_eq!(served(&archive, &head(stream, first)), Err(FetchError::UnknownRoot));
+	assert_eq!(served(&archive, &messages(stream, 2, latest, 1024)), Ok(payloads(3, 2)));
+}
+
+#[test]
 fn retention_drops_below_the_watermark_and_past_the_horizon() {
 	let mut archive = TestArchive::open(Arc::new(MemoryStore::default()));
 	let mut model = Model::default();
@@ -1162,7 +1188,8 @@ fn retention_drops_below_the_watermark_and_past_the_horizon() {
 
 	// Block 3 is finalized; the receiver confirmed the channel up to 4; the horizon cuts at 50.
 	let watermarks = BTreeMap::from([(a, 4)]);
-	archive.retain(3, Some(&watermarks), 50).unwrap();
+	archive.retain(3, Some(&watermarks)).unwrap();
+	archive.expire(50).unwrap();
 
 	// The channel: nothing below the watermark, everything above it.
 	assert_eq!(
@@ -1186,7 +1213,8 @@ fn retention_drops_below_the_watermark_and_past_the_horizon() {
 	);
 
 	// Retention is idempotent, and later blocks still archive and serve.
-	archive.retain(3, Some(&watermarks), 50).unwrap();
+	archive.retain(3, Some(&watermarks)).unwrap();
+	archive.expire(50).unwrap();
 	let root4 = import(&mut archive, &mut model, 4, vec![(a, payloads(4, 1))]);
 	assert_eq!(served(&archive, &messages(a, 4, root4, u32::MAX)).unwrap().len(), 3);
 }
@@ -1268,7 +1296,8 @@ fn a_pruned_state_still_serves_later_blocks_without_sends() {
 		.unwrap();
 	archive.import_block(3, 2, 3, 10, vec![], None).unwrap();
 	archive.import_block(4, 3, 4, 100, vec![], None).unwrap();
-	archive.retain(4, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(4, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 
 	// The superseded root is gone; the current one, an idle sender's newest included, is served.
 	assert_eq!(
@@ -1283,7 +1312,8 @@ fn a_pruned_state_still_serves_later_blocks_without_sends() {
 		Err(FetchError::OutsideHorizon { lowest: MessagePosition(1) })
 	);
 	// Idempotent.
-	archive.retain(4, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(4, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 	assert!(served(&archive, &head(r, root2)).is_ok());
 
 	// After a restart the tip's state is still known, so the next root is right.
@@ -1296,7 +1326,8 @@ fn a_pruned_state_still_serves_later_blocks_without_sends() {
 	assert_eq!(served(&archive, &messages(a, 5, root5, u32::MAX)), Ok(payloads(5, 2)));
 
 	// Once a kept block sends again, the old state is superseded and goes with its root.
-	archive.retain(5, Some(&BTreeMap::new()), 150).unwrap();
+	archive.retain(5, Some(&BTreeMap::new())).unwrap();
+	archive.expire(150).unwrap();
 	assert_eq!(archive.serve_messages(&head(r, root2), u32::MAX), Err(FetchError::UnknownRoot));
 	assert_eq!(served(&archive, &messages(a, 5, root5, u32::MAX)), Ok(payloads(5, 2)));
 	assert!(served(&archive, &head(r, root5)).is_ok());
@@ -1314,7 +1345,8 @@ fn retention_keeps_every_leaf_the_oldest_kept_block_sent() {
 	archive
 		.import_block(1, 0, 1, 10, vec![(stream, first.clone())], Some(root1))
 		.unwrap();
-	archive.retain(1, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(1, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 	assert_eq!(served(&archive, &messages(stream, 0, root1, u32::MAX)), Ok(first));
 
 	// Block 2 sends three more; block 1 passes the horizon. Block 2's registers all stay.
@@ -1322,14 +1354,16 @@ fn retention_keeps_every_leaf_the_oldest_kept_block_sent() {
 	archive
 		.import_block(2, 1, 2, 100, vec![(stream, second.clone())], Some(root2))
 		.unwrap();
-	archive.retain(2, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(2, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 	assert_eq!(served(&archive, &messages(stream, 2, root2, u32::MAX)), Ok(second.clone()));
 	assert_eq!(
 		archive.serve_messages(&messages(stream, 1, root2, u32::MAX), u32::MAX),
 		Err(FetchError::OutsideHorizon { lowest: MessagePosition(2) })
 	);
 	// Again, once block 1's boundary is gone: the floor stays.
-	archive.retain(2, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(2, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 	assert_eq!(served(&archive, &messages(stream, 2, root2, u32::MAX)), Ok(second.clone()));
 
 	// Block 3 sends no registers; block 2 passes the horizon. The head stays, with the frontier
@@ -1338,7 +1372,8 @@ fn retention_keeps_every_leaf_the_oldest_kept_block_sent() {
 	archive
 		.import_block(3, 2, 3, 200, vec![(other, payloads(9, 1))], Some(root3))
 		.unwrap();
-	archive.retain(3, Some(&BTreeMap::new()), 150).unwrap();
+	archive.retain(3, Some(&BTreeMap::new())).unwrap();
+	archive.expire(150).unwrap();
 	assert_eq!(served(&archive, &head(stream, root3)), Ok(second[2..].to_vec()));
 	assert_eq!(
 		archive.serve_messages(&messages(stream, 3, root3, u32::MAX), u32::MAX),
@@ -1359,7 +1394,8 @@ fn a_channel_without_a_watermark_keeps_everything() {
 	archive
 		.import_block(2, 1, 2, 100, vec![(a, payloads(2, 1))], Some(root2))
 		.unwrap();
-	archive.retain(2, Some(&BTreeMap::new()), 50).unwrap();
+	archive.retain(2, Some(&BTreeMap::new())).unwrap();
+	archive.expire(50).unwrap();
 	assert_eq!(served(&archive, &messages(a, 0, root2, u32::MAX)).unwrap().len(), 4);
 }
 
@@ -1398,7 +1434,7 @@ fn archive_backfill_tries_the_next_peer_in_the_same_round() {
 	let archive = RwLock::new(seeded);
 	let transport = Rotating::new(Arc::new(ArchivePeers::new(full, &[0, u32::MAX])));
 	let stream = channel(1);
-	archive.write().retain(10, Some(&[(stream, 2)].into()), 0).unwrap();
+	archive.write().retain(10, Some(&[(stream, 2)].into())).unwrap();
 	futures::executor::block_on(backfill(&archive, &10, 2000.into(), &transport));
 	assert!(!archive.read().backfill_pending().contains(&stream));
 	assert_eq!(
