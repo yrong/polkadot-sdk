@@ -24,6 +24,11 @@
 //! clamp_min(time() - (parachain_spec_msg_oldest_pending_timestamp_seconds > 0), 0)
 //! ```
 //!
+//! On collators, `receiver_cursor_age_blocks` starts at zero when a finalized cursor first
+//! trails a verified sender head. It resets on progress. The series disappears at finality
+//! when the lane catches up, the verified range no longer covers the cursor or the runtime
+//! stops watching the lane, for example when its queue fills.
+//!
 //! Fetch success percentage, excluding expected unwritten-stream polls and idle windows:
 //!
 //! ```promql
@@ -37,7 +42,7 @@ use crate::LOG_TARGET;
 use codec::DecodeAll;
 use cumulus_primitives_core::ParaId;
 use cumulus_primitives_spec_messaging::StreamId;
-use cumulus_primitives_spec_messaging_protocol::ChannelMessage;
+use cumulus_primitives_spec_messaging_protocol::{ChannelMessage, InChannelId};
 use prometheus_endpoint::{register, CounterVec, GaugeVec, Opts, PrometheusError, Registry, U64};
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -50,6 +55,7 @@ struct Inner {
 	confirmed: CounterVec<U64>,
 	pending: GaugeVec<U64>,
 	oldest_pending: GaugeVec<U64>,
+	cursor_age: GaugeVec<U64>,
 	fetch_requests: CounterVec<U64>,
 	fetch_attempts: CounterVec<U64>,
 }
@@ -103,6 +109,16 @@ impl Metrics {
 				)?,
 				registry,
 			)?,
+			cursor_age: register(
+				GaugeVec::new(
+					Opts::new(
+						"parachain_spec_msg_receiver_cursor_age_blocks",
+						"Finalized blocks without cursor progress while a verified backlog exists.",
+					),
+					&["source", "domain", "channel"],
+				)?,
+				registry,
+			)?,
 			fetch_requests: register(
 				CounterVec::new(
 					Opts::new(
@@ -134,6 +150,13 @@ impl Metrics {
 		})
 	}
 
+	pub(crate) fn cursor_age(&self) -> Option<CursorAge> {
+		self.0.as_ref().map(|metrics| CursorAge {
+			gauge: metrics.cursor_age.clone(),
+			channels: BTreeMap::new(),
+		})
+	}
+
 	pub(crate) fn fetch(&self, source: ParaId, kind: FetchKind) -> FetchMetrics<'_> {
 		let observation = FetchMetrics {
 			metrics: self.0.as_deref(),
@@ -156,6 +179,37 @@ impl Metrics {
 			]);
 		}
 		observation
+	}
+}
+
+pub(crate) struct CursorAge {
+	gauge: GaugeVec<U64>,
+	/// Last observed cursor and the first finalized block where it was behind.
+	channels: BTreeMap<InChannelId, (u64, u64)>,
+}
+
+impl CursorAge {
+	fn labels(id: InChannelId) -> [String; 3] {
+		[u32::from(id.sender).to_string(), id.domain.to_string(), id.num.to_string()]
+	}
+
+	pub(crate) fn update(&mut self, number: u64, behind: impl Iterator<Item = (InChannelId, u64)>) {
+		let mut previous = std::mem::take(&mut self.channels);
+		for (id, cursor) in behind {
+			let since = match previous.remove(&id) {
+				Some((last, since)) if cursor == last => since,
+				_ => number,
+			};
+			self.channels.insert(id, (cursor, since));
+			let labels = Self::labels(id);
+			self.gauge
+				.with_label_values(&labels.each_ref().map(String::as_str))
+				.set(number - since);
+		}
+		for id in previous.into_keys() {
+			let labels = Self::labels(id);
+			let _ = self.gauge.remove_label_values(&labels.each_ref().map(String::as_str));
+		}
 	}
 }
 

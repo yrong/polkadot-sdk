@@ -25,7 +25,7 @@
 
 use crate::{
 	fetch::{fetch_head, fetch_range, RequestError, Rotating, Transport},
-	metrics::{FetchKind, Metrics},
+	metrics::{CursorAge, FetchKind, Metrics},
 	pool::{Binding, HeadRead, SourcePool},
 	LOG_TARGET,
 };
@@ -117,6 +117,7 @@ struct LiveBlock {
 
 struct State<H> {
 	finalized: u64,
+	cursor_age: Option<CursorAge>,
 	sources: BTreeMap<ParaId, SourcePool>,
 	live: HashMap<H, LiveBlock>,
 }
@@ -168,6 +169,7 @@ where
 			transport: Rotating::new(transport),
 			state: Mutex::new(State {
 				finalized: 0,
+				cursor_age: None,
 				sources: BTreeMap::new(),
 				live: HashMap::new(),
 			}),
@@ -176,8 +178,9 @@ where
 		}
 	}
 
-	/// Record fetch outcomes in the node's shared metrics registry.
+	/// Record fetch outcomes and finalized cursor progress in the node's registry.
 	pub fn with_metrics(mut self, metrics: Metrics) -> Self {
+		self.state.get_mut().cursor_age = metrics.cursor_age();
 		self.metrics = metrics;
 		self
 	}
@@ -611,6 +614,19 @@ where
 		}
 		state.finalized = number;
 		state.live.retain(|_, block| block.number > number);
+		let State { sources, cursor_age, .. } = &mut *state;
+		if let Some(age) = cursor_age {
+			let behind = finalized.sources.iter().flat_map(|(source, wants)| {
+				let pool = sources.get(source);
+				wants.channels.iter().filter_map(move |(id, stored)| {
+					let reach = pool?.reach.get(&id.sender_data_stream(self.us).1)?;
+					let cursor = stored.leaf_count();
+					// A rollback can put the cursor before the verified range.
+					reach.contains(&cursor).then_some((*id, cursor))
+				})
+			});
+			age.update(number, behind);
+		}
 		for (source, wants) in &finalized.sources {
 			if let Some(pool) = state.sources.get_mut(source) {
 				for (id, stored) in &wants.channels {

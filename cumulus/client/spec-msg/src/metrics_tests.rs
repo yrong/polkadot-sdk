@@ -8,13 +8,14 @@ use crate::{
 	tests::{
 		ack, channel, frontier_at, import, messages, ArchiveTransport, Model, TestArchive, TestPeer,
 	},
-	ArchiveError, Budget, MemoryStore, Metrics, Receiver, SourceWants, Transport,
+	ArchiveError, Budget, ChainView, MemoryStore, Metrics, Receiver, SourceWants, Transport,
 };
 use codec::Encode;
 use cumulus_primitives_core::ParaId;
 use cumulus_primitives_spec_messaging::{MessagePosition, MmrFrontier, StreamId};
 use cumulus_primitives_spec_messaging_protocol::{
-	ChannelMessage, FetchError, FetchResponse, InChannelId, MessagesRequest, MessagesResponse,
+	ChannelMessage, ConsumedStreams, FetchError, FetchResponse, InChannelId, MessagesRequest,
+	MessagesResponse,
 };
 use futures::{executor::block_on, FutureExt};
 use prometheus_endpoint::Registry;
@@ -701,4 +702,63 @@ fn receiver_fetch_and_finalized_sender_watermark_update_their_nodes_metrics() {
 		.retain(1, Some(&BTreeMap::from([(channel(2001), 2)])), u64::MAX)
 		.expect("finalized watermark advances retention; qed");
 	delivery(&sender_registry, 1, 1, 0);
+}
+
+#[test]
+fn cursor_age_tracks_only_verified_backlog_at_finality() {
+	let (sender_registry, sender_metrics) = metrics();
+	let mut sender = archive(Arc::new(MemoryStore::default()), sender_metrics);
+	let leaves = vec![data(1), data(2)];
+	let root = import(&mut sender, &mut Model::default(), 1, vec![(channel(2001), leaves.clone())]);
+	sender
+		.retain(1, Some(&BTreeMap::from([(channel(2001), 0)])), u64::MAX)
+		.expect("finalized block is archived; qed");
+	let (registry, metrics) = metrics();
+	let peer = TestPeer { archive: Arc::new(sender), tamper: false };
+	let transport = ArchiveTransport(vec![(PeerId::random(), peer)]);
+	let receiver = Receiver::<u64, _>::new(2001.into(), Budget::default(), Arc::new(transport))
+		.with_metrics(metrics);
+	let id = InChannelId { sender: 2000.into(), domain: 0, num: 0 };
+	let view = |cursor| {
+		ChainView::new(ConsumedStreams {
+			channels: BTreeMap::from([(id, frontier_at(&leaves, cursor))]),
+			..Default::default()
+		})
+	};
+	let age = || {
+		sample(
+			&registry,
+			"receiver_cursor_age_blocks",
+			&[("source", "2000"), ("domain", "0"), ("channel", "0")],
+		)
+	};
+
+	// The fetch started at position 1 on the best fork. Finality still needs position 0.
+	block_on(receiver.on_root(id.sender, root, &view(1).sources[&id.sender]));
+	receiver.on_finalized(10, &view(0));
+	assert_eq!(age(), None);
+	block_on(receiver.on_root(id.sender, root, &view(0).sources[&id.sender]));
+	receiver.on_finalized(11, &view(0));
+	assert_eq!(age(), Some(0.0));
+	receiver.on_finalized(14, &view(0));
+	assert_eq!(age(), Some(3.0));
+	receiver.on_finalized(15, &view(1));
+	assert_eq!(age(), Some(0.0));
+
+	// A full queue removes the channel from the finalized watch set.
+	receiver.on_finalized(16, &ChainView::default());
+	assert_eq!(age(), None);
+	receiver.on_finalized(17, &view(1));
+	assert_eq!(age(), Some(0.0));
+	receiver.forget(&id.sender);
+	receiver.on_finalized(18, &view(1));
+	assert_eq!(age(), None);
+
+	// The receiver caught up before its ACK reached the sender.
+	block_on(receiver.on_root(id.sender, root, &view(1).sources[&id.sender]));
+	receiver.on_finalized(19, &view(1));
+	assert_eq!(age(), Some(0.0));
+	receiver.on_finalized(20, &view(2));
+	assert_eq!(age(), None);
+	delivery(&sender_registry, 2, 0, 2);
 }
