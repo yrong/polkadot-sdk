@@ -387,7 +387,6 @@ mod benchmarks {
 			data.channels.insert(channel, vec![ChannelMessage::Data(Vec::new()).encode()]);
 		}
 		mark_rolled_over::<T>();
-		Pallet::<T>::pre_inherents();
 
 		#[extrinsic_call]
 		enact_messages(RawOrigin::None, data);
@@ -415,7 +414,6 @@ mod benchmarks {
 			..Default::default()
 		};
 		mark_rolled_over::<T>();
-		Pallet::<T>::pre_inherents();
 
 		#[extrinsic_call]
 		enact_messages(RawOrigin::None, data);
@@ -436,7 +434,6 @@ mod benchmarks {
 			..Default::default()
 		};
 		mark_rolled_over::<T>();
-		Pallet::<T>::pre_inherents();
 
 		#[extrinsic_call]
 		enact_messages(RawOrigin::None, data);
@@ -481,7 +478,6 @@ mod benchmarks {
 			data.registers.insert(channel, read);
 		}
 		mark_rolled_over::<T>();
-		Pallet::<T>::pre_inherents();
 
 		#[extrinsic_call]
 		enact_messages(RawOrigin::None, data);

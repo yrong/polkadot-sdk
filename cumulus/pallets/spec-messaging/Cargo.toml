@@ -34,7 +34,6 @@ xcm-builder = { workspace = true }
 
 # Cumulus
 cumulus-primitives-core = { workspace = true }
-cumulus-primitives-parachain-inherent = { workspace = true }
 cumulus-primitives-spec-messaging = { workspace = true }
 cumulus-primitives-spec-messaging-protocol = { workspace = true }
 
@@ -49,7 +48,6 @@ default = ["std"]
 std = [
 	"codec/std",
 	"cumulus-primitives-core/std",
-	"cumulus-primitives-parachain-inherent/std",
 	"cumulus-primitives-spec-messaging-protocol/std",
 	"cumulus-primitives-spec-messaging/std",
 	"frame-benchmarking?/std",

@@ -5457,7 +5457,6 @@ version = "0.1.0"
 dependencies = [
  "cumulus-pallet-xcmp-queue",
  "cumulus-primitives-core",
- "cumulus-primitives-parachain-inherent",
  "cumulus-primitives-spec-messaging",
  "cumulus-primitives-spec-messaging-protocol",
  "frame-benchmarking",

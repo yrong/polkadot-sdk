@@ -59,7 +59,6 @@ fn roll_one_block() {
 	let next = n + 1;
 	System::initialize(&next, &Default::default(), &Default::default());
 	SpecMessaging::on_initialize(next);
-	SpecMessaging::pre_inherents();
 }
 
 fn expected_root(entries: &[(StreamId, &[&[u8]])]) -> StreamsRoot {
@@ -1347,7 +1346,6 @@ fn roll_in_bundle(index: u8) {
 	digest.push(CumulusDigestItem::BlockBundleInfo(info).to_digest_item());
 	System::initialize(&(n + 1), &Default::default(), &digest);
 	SpecMessaging::on_initialize(n + 1);
-	SpecMessaging::pre_inherents();
 }
 
 fn reserved_proof() -> u64 {
@@ -1409,7 +1407,7 @@ fn only_a_bundles_first_block_consumes() {
 		assert_eq!(created(&later), None);
 		assert_noop!(
 			SpecMessaging::enact_messages(RuntimeOrigin::none(), later.clone()),
-			Error::<Test>::NoInherentBudget
+			Error::<Test>::UnexpectedInherent
 		);
 
 		roll_in_bundle(0);
@@ -1421,7 +1419,7 @@ fn only_a_bundles_first_block_consumes() {
 		assert_eq!(created(&later), None);
 		assert_noop!(
 			SpecMessaging::enact_messages(RuntimeOrigin::none(), later),
-			Error::<Test>::NoInherentBudget
+			Error::<Test>::UnexpectedInherent
 		);
 	});
 }
@@ -1490,15 +1488,9 @@ fn create_inherent_trims_to_the_remaining_ref_time() {
 			}
 			(inherent_overhead::<Test>() + enact_weight::<Test>(&data)).ref_time()
 		};
-		let max = <Test as frame_system::Config>::BlockWeights::get().max_block.ref_time();
 		// `(payloads kept, register kept)` with `left` ref time in the block.
 		let kept = |left: u64| {
-			frame_system::BlockWeight::<Test>::kill();
-			System::register_extra_weight_unchecked(
-				Weight::from_parts(max - left, 0),
-				DispatchClass::Mandatory,
-			);
-			SpecMessaging::pre_inherents();
+			MaxInherentWeight::set(MockBlockWeights::get().max_block.set_ref_time(left));
 			created(&offered).map_or((0, false), |data| {
 				(data.channels.get(&ch).map_or(0, Vec::len), !data.registers.is_empty())
 			})
@@ -1513,7 +1505,7 @@ fn create_inherent_trims_to_the_remaining_ref_time() {
 }
 
 #[test]
-fn authoring_and_import_share_the_budget_captured_before_inherents() {
+fn authoring_and_import_share_the_static_cap() {
 	for ref_time in [true, false] {
 		new_test_ext().execute_with(|| {
 			let ch = in_channel();
@@ -1533,97 +1525,26 @@ fn authoring_and_import_share_the_budget_captured_before_inherents() {
 				.saturating_add_proof_size(first_lift_bytes())
 			};
 			let max = MockBlockWeights::get().max_block;
-			let migration = booked(&both) - booked(&first);
-			MigrationWeight::set(migration);
-			OtherInherentsWeight::set(Weight::from_parts(20_000, 64));
-			let busy = max - booked(&both) - OtherInherentsWeight::get();
-			let used = if ref_time {
-				Weight::from_parts(busy.ref_time(), 0)
+			MigrationWeight::set(booked(&both) - booked(&first));
+			let cap = booked(&both);
+			MaxInherentWeight::set(if ref_time {
+				max.set_ref_time(cap.ref_time())
 			} else {
-				Weight::from_parts(0, busy.proof_size())
-			};
-			System::register_extra_weight_unchecked(used, DispatchClass::Mandatory);
-			SpecMessaging::pre_inherents();
+				max.set_proof_size(cap.proof_size())
+			});
 			assert_eq!(created(&both), Some(both.clone()));
 
 			Migrating::set(true);
-			SpecMessaging::pre_inherents();
 			let selected = created(&both).expect("one message fits exactly");
 			assert_eq!(selected, first);
-			System::register_extra_weight_unchecked(
-				OtherInherentsWeight::get(),
-				DispatchClass::Mandatory,
-			);
 			assert_err!(
 				SpecMessaging::enact_messages(RuntimeOrigin::none(), both),
 				Error::<Test>::InherentOverweight
 			);
 			assert_ok!(SpecMessaging::enact_messages(RuntimeOrigin::none(), selected));
 			Migrating::set(false);
-			MigrationWeight::set(Weight::zero());
-			OtherInherentsWeight::set(Weight::zero());
 		});
 	}
-}
-
-#[test]
-fn create_inherent_trims_to_the_remaining_block_length() {
-	use frame_support::dispatch::GetDispatchInfo;
-	use frame_system::{mocking::MockUncheckedExtrinsic, CheckWeight};
-	use sp_runtime::{traits::TransactionExtension, transaction_validity::InvalidTransaction};
-
-	new_test_ext().execute_with(|| {
-		let ch = in_channel();
-		accept(ch);
-		let first = channel_item(ch, vec![data(&[1; 64])]);
-		let both = channel_item(ch, vec![data(&[1; 64]), data(b"second")]);
-		let bare = |data| {
-			MockUncheckedExtrinsic::<Test>::new_bare(Call::<Test>::enact_messages { data }.into())
-		};
-		let check = |xt: MockUncheckedExtrinsic<Test>| {
-			CheckWeight::<Test>::bare_validate_and_prepare(
-				&xt.function,
-				&xt.get_dispatch_info(),
-				xt.encoded_size(),
-			)
-		};
-		let limits: frame_system::limits::BlockLength =
-			<Test as frame_system::Config>::BlockLength::get();
-		let limit = *limits.max.get(DispatchClass::Mandatory);
-		let room = bare(first.clone()).encoded_size() as u32;
-		frame_system::BlockSize::<Test>::put(limit - room);
-
-		assert_eq!(check(bare(both.clone())), Err(InvalidTransaction::ExhaustsResources.into()));
-		let selected = created(&both).expect("the first message fits");
-		assert_eq!(selected, first);
-		assert_ok!(check(bare(selected)));
-		assert_eq!(System::block_size(), limit);
-		frame_system::BlockSize::<Test>::put(limit - room + 1);
-		assert!(created(&both).is_none());
-
-		want_open(out_channel());
-		let read = register_read(0);
-		let mut mixed = first;
-		mixed.registers.clone_from(&read.registers);
-		let mixed_len = bare(mixed.clone()).encoded_size() as u32;
-		frame_system::BlockSize::<Test>::put(limit - mixed_len + 1);
-		assert_eq!(created(&mixed), Some(read.clone()));
-
-		let mut inputs = InherentData::new();
-		inputs.put_data(INHERENT_IDENTIFIER, &read).unwrap();
-		let other = [0u8; 32];
-		inputs.put_data(*b"other123", &other).unwrap();
-		inputs.put_data(*b"other456", &()).unwrap();
-		// Even an empty inherent input needs room for its extrinsic framing.
-		let used = limit - bare(read.clone()).encoded_size() as u32 - other.len() as u32 - 2 * 32;
-		frame_system::BlockSize::<Test>::put(used + 1);
-		assert!(SpecMessaging::create_inherent(&inputs).is_none());
-		frame_system::BlockSize::<Test>::put(used);
-		assert_eq!(
-			SpecMessaging::create_inherent(&inputs),
-			Some(Call::enact_messages { data: read })
-		);
-	});
 }
 
 #[test]
@@ -1671,12 +1592,7 @@ fn mixed_inherent_fits_the_weight_booked_for_its_bare_extrinsic() {
 		// Both streams belong to the same source.
 		let needed = booked + Weight::from_parts(0, first_lift_bytes() + lift_len() as u64);
 		let trimmed = [Weight::from_parts(1, 0), Weight::from_parts(0, 1)].map(|short| {
-			frame_system::BlockWeight::<Test>::kill();
-			System::register_extra_weight_unchecked(
-				weights.max_block - needed + short,
-				DispatchClass::Mandatory,
-			);
-			SpecMessaging::pre_inherents();
+			MaxInherentWeight::set(needed - short);
 			created(&offered) != Some(offered.clone())
 		});
 		assert_eq!(trimmed, [true, true], "trim when ref time or proof size is one unit short");
@@ -1691,7 +1607,6 @@ fn create_inherent_counts_its_own_proof_size() {
 		want_open(out_channel());
 		let payloads = vec![data(&[1]), data(&[1; 100]), data(&[2; 100])];
 		let read = register_read(0);
-		let max = <Test as frame_system::Config>::BlockWeights::get().max_block.proof_size();
 		// What `data` takes of the block's proof: its lifts and encoded items, and the storage
 		// proof the inherent is charged for.
 		let needs = |data: &MessagingInherentData| {
@@ -1701,12 +1616,7 @@ fn create_inherent_counts_its_own_proof_size() {
 				streams as u64 * first_lift_bytes()
 		};
 		let kept = |offered: &MessagingInherentData, left: u64| {
-			frame_system::BlockWeight::<Test>::kill();
-			System::register_extra_weight_unchecked(
-				Weight::from_parts(0, max - left),
-				DispatchClass::Mandatory,
-			);
-			SpecMessaging::pre_inherents();
+			MaxInherentWeight::set(MockBlockWeights::get().max_block.set_proof_size(left));
 			created(offered).unwrap_or_default()
 		};
 
@@ -1730,18 +1640,11 @@ fn a_channel_item_that_fills_the_ref_time_leaves_room_for_the_register_read() {
 		offered.registers = register_read(0).registers;
 		let channel_alone = enact_weight::<Test>(&channel_item(ch, payloads)).ref_time();
 		let register_alone = enact_weight::<Test>(&register_read(0)).ref_time();
-		let max = <Test as frame_system::Config>::BlockWeights::get().max_block.ref_time();
 		// The block has room for the whole channel item, or for the register read, not both: a
 		// backlogged channel offers that much in every block.
-		frame_system::BlockWeight::<Test>::kill();
-		System::register_extra_weight_unchecked(
-			Weight::from_parts(
-				max - inherent_overhead::<Test>().ref_time() - channel_alone.max(register_alone),
-				0,
-			),
-			DispatchClass::Mandatory,
-		);
-		SpecMessaging::pre_inherents();
+		MaxInherentWeight::set(MockBlockWeights::get().max_block.set_ref_time(
+			inherent_overhead::<Test>().ref_time() + channel_alone.max(register_alone),
+		));
 		let data = created(&offered).expect("something fits");
 		// The register carries our flow-control grant: the sender stalls without it.
 		assert!(!data.registers.is_empty(), "the register read is kept");
@@ -1793,16 +1696,14 @@ fn a_ref_time_trim_does_not_always_cut_the_same_channels() {
 		}
 		// Room for one channel item per block, in every block.
 		let one = enact_weight::<Test>(&channel_item(channels[0], vec![data(&[1]), data(b"a")]));
-		let max = <Test as frame_system::Config>::BlockWeights::get().max_block.ref_time();
 		let mut served = BTreeSet::new();
 		for n in 1..=8 {
 			System::set_block_number(n);
-			frame_system::BlockWeight::<Test>::kill();
-			System::register_extra_weight_unchecked(
-				Weight::from_parts(max - (inherent_overhead::<Test>() + one).ref_time(), 0),
-				DispatchClass::Mandatory,
+			MaxInherentWeight::set(
+				MockBlockWeights::get()
+					.max_block
+					.set_ref_time((inherent_overhead::<Test>() + one).ref_time()),
 			);
-			SpecMessaging::pre_inherents();
 			let data = created(&offered).expect("one channel item fits");
 			assert_eq!(data.channels.len(), 1);
 			served.extend(data.channels.keys().copied());
@@ -1823,18 +1724,16 @@ fn two_lanes_competing_for_one_slot_both_win_under_fixed_bundle_lengths() {
 			offered.channels.insert(*ch, vec![data(&[1]), data(b"a")]);
 		}
 		let one = enact_weight::<Test>(&channel_item(channels[0], vec![data(&[1]), data(b"a")]));
-		let max = <Test as frame_system::Config>::BlockWeights::get().max_block.ref_time();
 		// Only bundle starts consume, so the trimmer sees every `len`-th block number.
 		for len in 1..=6u64 {
 			let mut served = BTreeSet::new();
 			for start in (1..=8).map(|k| k * len) {
 				System::set_block_number(start);
-				frame_system::BlockWeight::<Test>::kill();
-				System::register_extra_weight_unchecked(
-					Weight::from_parts(max - (inherent_overhead::<Test>() + one).ref_time(), 0),
-					DispatchClass::Mandatory,
+				MaxInherentWeight::set(
+					MockBlockWeights::get()
+						.max_block
+						.set_ref_time((inherent_overhead::<Test>() + one).ref_time()),
 				);
-				SpecMessaging::pre_inherents();
 				let data = created(&offered).expect("one channel item fits");
 				served.extend(data.channels.into_keys());
 			}
@@ -1970,7 +1869,7 @@ fn strict_on_import_rejects_bad_items() {
 
 		roll_one_block();
 		assert_ok!(enact(channel_item(ch, vec![data(&[1])])));
-		assert_err!(enact(MessagingInherentData::default()), Error::<Test>::NoInherentBudget);
+		assert_err!(enact(MessagingInherentData::default()), Error::<Test>::UnexpectedInherent);
 	});
 }
 
@@ -3027,7 +2926,6 @@ mod xcm_layer {
 					} else {
 						System::initialize(&(n + 1), &Default::default(), &Default::default());
 						SpecMessaging::on_initialize(n + 1);
-						SpecMessaging::pre_inherents();
 						System::note_finished_initialize();
 					}
 					assert!(Router::get_messages().is_empty());

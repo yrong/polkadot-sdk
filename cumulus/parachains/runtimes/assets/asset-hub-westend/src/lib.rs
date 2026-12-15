@@ -237,7 +237,6 @@ impl frame_system::Config for Runtime {
 	type MaxConsumers = frame_support::traits::ConstU32<16>;
 	type MultiBlockMigrator = MultiBlockMigrations;
 	type SingleBlockMigrations = Migrations;
-	type PreInherents = SpecMessaging;
 	type OnNewAccount = pallet_revive::AutoMapper<Runtime>;
 	type OnKilledAccount = pallet_revive::AutoMapper<Runtime>;
 }
@@ -1070,7 +1069,6 @@ impl pallet_proxy::Config for Runtime {
 parameter_types! {
 	pub const ReservedXcmpWeight: Weight = MAXIMUM_BLOCK_WEIGHT.saturating_div(4);
 	pub const ReservedDmpWeight: Weight = MAXIMUM_BLOCK_WEIGHT.saturating_div(4);
-	pub OtherInherentsWeight: Weight = ReservedDmpWeight::get() + ReservedXcmpWeight::get();
 }
 
 impl cumulus_pallet_parachain_system::Config for Runtime {
@@ -1158,7 +1156,7 @@ impl sp_runtime::traits::Convert<u32, Weight> for SpecMsgEnqueueWeight {
 
 impl cumulus_pallet_spec_messaging::Config for Runtime {
 	type SelfParaId = ParachainInfo;
-	type OtherInherentsWeight = OtherInherentsWeight;
+	type MaxInherentWeight = ReservedXcmpWeight;
 	type MigrationServiceWeight = MbmServiceWeight;
 	type MaxInFlight = ConstU32<128>;
 	// Bound the work from hook-driven sends, which can run without a block-room check.

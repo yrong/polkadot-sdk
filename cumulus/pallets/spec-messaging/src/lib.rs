@@ -24,9 +24,6 @@
 //! Lifecycle: block `N` stages its sends and consumption; at block end
 //! [`Pallet::commit_streams_root`] publishes pending ack registers and folds the [`StreamsRoot`];
 //! the first spec-msg action of `N+1` clears the previous block's payloads and transient state.
-//!
-//! Run this pallet last in `PreInherents` so it captures the remaining block weight for the
-//! messaging inherent.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -53,7 +50,7 @@ use frame_support::{
 	ensure,
 	inherent::InherentData,
 	pallet_prelude::Weight,
-	traits::{EnsureOrigin, Get, PreInherents},
+	traits::{EnsureOrigin, Get},
 	BoundedVec,
 };
 use polkadot_core_primitives::Hash;
@@ -172,8 +169,10 @@ pub mod pallet {
 		/// Reports queue usage and receives consumed `Data` payloads.
 		type DataHandler: OnSpecMsgData;
 
-		/// Fixed block weight set aside for the runtime's other inherents.
-		type OtherInherentsWeight: Get<Weight>;
+		/// Block weight set aside for the messaging inherent, including its lift reservation and
+		/// encoded length. The runtime must leave room for it beside its other inherents and
+		/// hooks, and for its proof size within the mandatory block length.
+		type MaxInherentWeight: Get<Weight>;
 
 		/// The migrator's `MaxServiceWeight`, reserved only while a migration is running.
 		type MigrationServiceWeight: Get<Weight>;
@@ -270,11 +269,6 @@ pub mod pallet {
 		polkadot_runtime_parachains::GetMinFeeFactor<Pallet<T>>,
 	>;
 
-	/// Captured after block initialization and consumed by the block's only messaging inherent.
-	/// Only a bundle's first block has one, so a candidate consumes in one block.
-	#[pallet::storage]
-	pub type InherentBudget<T: Config> = StorageValue<_, Weight, OptionQuery>;
-
 	/// This block's consumption intervals; grouped/sorted by [`Pallet::consumption_record`],
 	/// cleared next block. Bounded by [`Config::MaxTouchedStreams`].
 	#[pallet::storage]
@@ -345,7 +339,7 @@ pub mod pallet {
 		/// This block's `StreamsRoot` is already committed; a later send could not be served.
 		RootCommitted,
 		/// `enact_messages` already ran this block, or the block is not its bundle's first.
-		NoInherentBudget,
+		UnexpectedInherent,
 		/// A channel to this chain itself.
 		ChannelToSelf,
 		/// The channel is not open for sending.
@@ -378,10 +372,7 @@ pub mod pallet {
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
 		fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
 			let drained = Self::roll_over();
-			T::WeightInfo::on_initialize(drained)
-				.saturating_add(T::WeightInfo::idle_commit())
-				// PreInherents reads the block weight and migration status and writes the budget.
-				.saturating_add(T::DbWeight::get().reads_writes(2, 1))
+			T::WeightInfo::on_initialize(drained).saturating_add(T::WeightInfo::idle_commit())
 		}
 
 		#[cfg(feature = "try-runtime")]
@@ -418,6 +409,12 @@ pub mod pallet {
 				inherent.all_lte(block),
 				"the messaging inherent the caps allow ({inherent:?}) must fit the block ({block:?})",
 			);
+			let cap = T::MaxInherentWeight::get();
+			let length = *T::BlockLength::get().max.get(DispatchClass::Mandatory);
+			assert!(
+				cap.all_lte(block) && cap.proof_size() <= u64::from(length),
+				"`MaxInherentWeight` ({cap:?}) must fit the block ({block:?}, {length} bytes)",
+			);
 			let drain = T::WeightInfo::on_initialize(T::MaxSendsPerBlock::get());
 			assert!(
 				drain.all_lte(block),
@@ -435,7 +432,7 @@ pub mod pallet {
 		pub fn enact_messages(origin: OriginFor<T>, data: MessagingInherentData) -> DispatchResult {
 			ensure_none(origin)?;
 			Self::roll_over();
-			let limit = InherentBudget::<T>::take().ok_or(Error::<T>::NoInherentBudget)?;
+			let limit = Self::inherent_limit().ok_or(Error::<T>::UnexpectedInherent)?;
 			let weight = enact_weight::<T>(&data)
 				.saturating_add_proof_size(bare_extrinsic_len(data.encoded_size() as u64));
 
@@ -735,23 +732,9 @@ pub mod pallet {
 				return None;
 			}
 
-			let (other_data, other_overhead) = Self::other_inherent_bytes(inherent_data);
-			let mut weight_left = InherentBudget::<T>::get()?;
-			// Large author-side inputs can exceed the fixed reserve, even before framing.
-			let excess = other_data.saturating_sub(T::OtherInherentsWeight::get().proof_size());
-			weight_left = weight_left.saturating_sub(Weight::from_parts(0, excess));
-			let length_limit = u64::from(
-				T::BlockLength::get()
-					.max
-					.get(DispatchClass::Mandatory)
-					.saturating_sub(frame_system::Pallet::<T>::block_size()),
-			)
-			.saturating_sub(other_data)
-			.saturating_sub(other_overhead);
 			let mut trim = InherentTrim {
 				lifts: LiftBudget::default(),
-				weight_left,
-				length_limit,
+				weight_left: Self::inherent_limit()?,
 				entry_bytes: 0,
 				tally: EnactTally::default(),
 			};
@@ -794,30 +777,6 @@ pub mod pallet {
 	}
 }
 
-impl<T: Config> PreInherents for Pallet<T> {
-	fn pre_inherents() {
-		use frame_support::migrations::MultiStepMigrator;
-		let weights = T::BlockWeights::get();
-		if !CumulusDigestItem::find_block_bundle_info(&frame_system::Pallet::<T>::digest())
-			.map_or(true, |info| info.index == 0)
-		{
-			InherentBudget::<T>::kill();
-			return;
-		}
-		let mut available = weights
-			.max_block
-			.saturating_sub(frame_system::Pallet::<T>::block_weight().total())
-			.saturating_sub(T::OtherInherentsWeight::get())
-			.saturating_sub(
-				weights.get(frame_support::dispatch::DispatchClass::Mandatory).base_extrinsic,
-			);
-		if T::MultiBlockMigrator::ongoing() {
-			available = available.saturating_sub(T::MigrationServiceWeight::get());
-		}
-		InherentBudget::<T>::put(available);
-	}
-}
-
 fn bare_extrinsic_len(data_len: u64) -> u64 {
 	let body = data_len + 3;
 	body + Compact(body).encoded_size() as u64
@@ -828,15 +787,13 @@ struct InherentTrim {
 	tally: EnactTally,
 	entry_bytes: u64,
 	weight_left: Weight,
-	length_limit: u64,
 }
 
 impl InherentTrim {
 	fn fits<T: Config>(&self, tally: &EnactTally, proof: u64, entry: u64) -> bool {
 		let len = tally.bare_extrinsic_len(self.entry_bytes + entry);
 		let proof = self.lifts.reserved.saturating_add(proof).saturating_add(len);
-		tally.weight::<T>().saturating_add_proof_size(proof).all_lte(self.weight_left) &&
-			len <= self.length_limit
+		tally.weight::<T>().saturating_add_proof_size(proof).all_lte(self.weight_left)
 	}
 
 	fn take_register<T: Config>(&mut self, channel_id: OutChannelId, lossy: &LossyRead) -> bool {
@@ -1086,16 +1043,6 @@ impl<T: Config> NodeLookup for TreeNodeOverlay<T> {
 impl<T: Config> NodeStore for TreeNodeOverlay<T> {
 	fn set_node(&mut self, key: NodeKey, node: InnerNode) {
 		self.0.insert(key, node);
-	}
-}
-
-/// Decodes to the length of an inherent's raw data, so other inherents can be sized without
-/// knowing their types.
-struct EncodedLen(usize);
-
-impl codec::Decode for EncodedLen {
-	fn decode<I: codec::Input>(input: &mut I) -> Result<Self, codec::Error> {
-		Ok(Self(input.remaining_len()?.unwrap_or(0)))
 	}
 }
 
@@ -1357,38 +1304,23 @@ impl<T: Config> Pallet<T> {
 		Ok(bytes as u64)
 	}
 
-	fn other_inherent_bytes(inherent_data: &InherentData) -> (u64, u64) {
-		use cumulus_primitives_parachain_inherent as para;
-
-		// Allow for the extrinsic wrapper and collection prefixes beyond the raw input.
-		const FRAMING_ALLOWANCE: u64 = 32;
-		// Parachain-system can flatten HRMP senders and replace even a tiny message with a hash.
-		const BYTES_PER_INBOUND_MESSAGE: u64 = 40;
-		let validation = inherent_data
-			.get_data::<para::ParachainInherentData>(&para::INHERENT_IDENTIFIER)
-			.ok()
-			.flatten()
-			.or_else(|| {
-				inherent_data
-					.get_data::<para::v0::ParachainInherentData>(
-						&para::PARACHAIN_INHERENT_IDENTIFIER_V0,
-					)
-					.ok()
-					.flatten()
-					.map(Into::into)
-			});
-		let message_overhead = validation.map_or(0, |data| {
-			let messages = data.downward_messages.len() +
-				data.horizontal_messages.values().map(Vec::len).sum::<usize>();
-			messages as u64 * BYTES_PER_INBOUND_MESSAGE
-		});
-		inherent_data
-			.identifiers()
-			.filter(|id| **id != INHERENT_IDENTIFIER)
-			.filter_map(|id| inherent_data.get_data::<EncodedLen>(id).ok().flatten())
-			.fold((0u64, message_overhead), |(data, overhead), len| {
-				(data.saturating_add(len.0 as u64), overhead.saturating_add(FRAMING_ALLOWANCE))
-			})
+	/// The messaging inherent's weight limit, or `None` if this block may not consume: only a
+	/// bundle's first block consumes, so a candidate consumes in one block, and only once.
+	fn inherent_limit() -> Option<Weight> {
+		use frame_support::migrations::MultiStepMigrator;
+		let first = CumulusDigestItem::find_block_bundle_info(&frame_system::Pallet::<T>::digest())
+			.map_or(true, |info| info.index == 0);
+		if !first || ConsumptionOutbox::<T>::exists() {
+			return None;
+		}
+		let base = T::BlockWeights::get()
+			.get(frame_support::dispatch::DispatchClass::Mandatory)
+			.base_extrinsic;
+		let mut limit = T::MaxInherentWeight::get().saturating_sub(base);
+		if T::MultiBlockMigrator::ongoing() {
+			limit = limit.saturating_sub(T::MigrationServiceWeight::get());
+		}
+		Some(limit)
 	}
 
 	/// Admit a prefix of payloads for an inbound channel. Authoring may shorten the admitted prefix
