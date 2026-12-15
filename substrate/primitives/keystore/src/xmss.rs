@@ -13,18 +13,33 @@ pub struct Keys(Mutex<BTreeMap<[u8; PUB_KEY_SIZE], Signer>>);
 
 struct Signer {
 	key: LeanXmssExpandedSecretKey,
+	set_id: u64,
+	ownership: Option<Message>,
 	last: Option<(u32, Message)>,
 }
 
 impl Keys {
-	/// Generate a fresh test key for a range of relay-chain heights.
-	pub fn generate(&self, heights: RangeInclusive<u32>) -> Result<[u8; PUB_KEY_SIZE], Error> {
+	/// Provision a fresh key for one validator set. The voting window can include
+	/// earlier heights because the next set is queued before activation.
+	pub fn generate(
+		&self,
+		set_id: u64,
+		heights: RangeInclusive<u32>,
+	) -> Result<[u8; PUB_KEY_SIZE], Error> {
+		// Reserve the preceding leaf for session key ownership, outside the voting window.
+		let reserved = heights
+			.start()
+			.checked_sub(1)
+			.filter(|_| !heights.is_empty())
+			.ok_or_else(|| Error::ValidationError("Invalid XMSS voting range".into()))?;
 		let mut seed = rand::random();
-		let key = LeanXmssExpandedSecretKey::pruned(&seed, heights);
+		let key = LeanXmssExpandedSecretKey::pruned(&seed, reserved..=*heights.end());
 		lean_xmss::internals::wipe(&mut seed);
 		let key = key.ok_or_else(|| Error::ValidationError("Empty XMSS range".into()))?;
 		let public = key.public_key().to_bytes();
-		self.0.lock().insert(public, Signer { key, last: None });
+		self.0
+			.lock()
+			.insert(public, Signer { key, set_id, ownership: None, last: None });
 		Ok(public)
 	}
 
@@ -38,16 +53,36 @@ impl Keys {
 		self.0.lock().contains_key(public)
 	}
 
-	/// A retry at the last height must be for the same commitment, even across set changes.
+	/// The SDK may request the same ownership proof again when registering session keys.
+	pub fn prove_ownership(
+		&self,
+		public: &[u8; PUB_KEY_SIZE],
+		message: &Message,
+	) -> Option<[u8; lean_xmss::SIG_SIZE]> {
+		let mut keys = self.0.lock();
+		let signer = keys.get_mut(public)?;
+		if signer.ownership.get_or_insert(*message) != message {
+			return None;
+		}
+		let leaf = *signer.key.leaf_indices().start();
+		Some(lean_xmss::sign(&signer.key, message, leaf).to_bytes())
+	}
+
+	/// A retry at the last height must be for the same commitment.
 	pub fn sign(
 		&self,
 		public: &[u8; PUB_KEY_SIZE],
+		set_id: u64,
 		height: u32,
 		message: &Message,
 	) -> Result<Option<Vec<u8>>, Error> {
 		let mut keys = self.0.lock();
 		let Some(signer) = keys.get_mut(public) else { return Ok(None) };
-		if !signer.key.leaf_indices().contains(&height) {
+		if signer.set_id != set_id {
+			return Err(Error::ValidationError("Wrong XMSS validator set".into()));
+		}
+		let leaves = signer.key.leaf_indices();
+		if height <= *leaves.start() || height > *leaves.end() {
 			return Err(Error::ValidationError("Height outside XMSS key range".into()));
 		}
 		if let Some((last, digest)) = signer.last {
