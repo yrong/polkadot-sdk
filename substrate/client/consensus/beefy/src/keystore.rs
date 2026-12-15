@@ -152,8 +152,49 @@ pub mod tests {
 		MemoryKeystore::new().into()
 	}
 
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn sign_xmss_commitment() {
+		use codec::Encode;
+		use sp_consensus_beefy::{
+			known_payloads::MMR_ROOT_ID,
+			xmss_crypto::{AuthorityId, Public},
+			Commitment, Payload,
+		};
+
+		let store = keystore();
+		let keys = store.beefy_xmss().expect("memory store has XMSS enabled; qed");
+		let key = Public(keys.generate(100..=101).expect("nonempty range; qed"));
+		let signer = BeefyKeystore::<AuthorityId>::from(Some(store));
+		assert_eq!(signer.authority_id(&[key]), Some(key));
+		assert_eq!(signer.public_keys().expect("memory store is available; qed"), vec![key]);
+		let mut vote = Commitment {
+			payload: Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]),
+			block_number: 100u32,
+			validator_set_id: 3,
+		};
+		let msg = vote.encode();
+		let mut trailing = msg.clone();
+		trailing.push(0);
+		assert!(signer.sign(&key, &trailing).is_err());
+		let sig = signer.sign(&key, &msg).expect("same commitment at a valid height; qed");
+		assert_eq!(&sig.0[..4], &100u32.to_le_bytes());
+		assert!(BeefyKeystore::verify(&key, &sig, &msg));
+		assert_eq!(signer.sign(&key, &msg).expect("same commitment at a valid height; qed"), sig);
+		vote.validator_set_id += 1;
+		assert!(!BeefyKeystore::verify(&key, &sig, &vote.encode()));
+		assert!(signer.sign(&key, &vote.encode()).is_err());
+		vote.block_number += 1;
+		assert!(signer.sign(&key, &vote.encode()).is_ok());
+		assert!(signer.sign(&key, &msg).is_err());
+		vote.block_number += 1;
+		assert!(signer.sign(&key, &vote.encode()).is_err());
+	}
+
 	fn pair_verify_should_work<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
@@ -193,8 +234,9 @@ pub mod tests {
 		owner: Option<Keyring<AuthorityId>>,
 	) -> AuthorityId
 	where
-		AuthorityId:
-			AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 		<AuthorityId as AppCrypto>::Pair: BeefySignerAuthority,
 		<AuthorityId as RuntimeAppPublic>::Signature:
 			Send + Sync + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Signature>,
@@ -230,7 +272,9 @@ pub mod tests {
 	}
 
 	fn pair_works<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
@@ -298,7 +342,9 @@ pub mod tests {
 	}
 
 	fn authority_id_works<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
@@ -339,7 +385,9 @@ pub mod tests {
 	}
 
 	fn sign_works<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
@@ -374,7 +422,9 @@ pub mod tests {
 	}
 
 	fn sign_error<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>(
 		expected_error_message: &str,
 	) where
@@ -425,7 +475,9 @@ pub mod tests {
 	}
 
 	fn verify_works<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
@@ -464,7 +516,9 @@ pub mod tests {
 
 	// Note that we use keys with and without a seed for this test.
 	fn public_keys_works<
-		AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+		AuthorityId: AuthorityIdBound
+			+ AppCrypto
+			+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	>()
 	where
 		<AuthorityId as sp_runtime::RuntimeAppPublic>::Signature:
