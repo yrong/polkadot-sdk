@@ -49,6 +49,13 @@ impl TryFrom<&[u8]> for Public {
 	}
 }
 
+/// Use ConvertInto for the BEEFY MMR authority leaf.
+impl From<Public> for Vec<u8> {
+	fn from(key: Public) -> Self {
+		key.0.to_vec()
+	}
+}
+
 impl AsRef<[u8]> for Public {
 	fn as_ref(&self) -> &[u8] {
 		&self.0
@@ -96,12 +103,26 @@ impl fmt::Display for Public {
 	}
 }
 
-fn signing_input(mut encoded: &[u8]) -> Option<(u32, Message)> {
+fn ownership_message(owner: &[u8]) -> Message {
+	let mut message = [0; lean_xmss::MESSAGE_LEN];
+	message[..32].copy_from_slice(&sp_crypto_hashing::keccak_256(owner));
+	message[32..].copy_from_slice(b"BEEFYPOP");
+	message
+}
+
+fn signing_input(mut encoded: &[u8]) -> Option<(u64, u32, Message)> {
 	let bytes = encoded;
 	let commitment = Commitment::<u32>::decode_all(&mut encoded).ok()?;
+	// Only the canonical MMR payload has one encoding per finalized root.
+	let id = crate::known_payloads::MMR_ROOT_ID;
+	let root = commitment.payload.get_raw(&id)?;
+	if root.len() != 32 || commitment.payload != crate::Payload::from_single_entry(id, root.clone())
+	{
+		return None;
+	}
 	let mut message = [0; lean_xmss::MESSAGE_LEN];
 	message[..32].copy_from_slice(&sp_crypto_hashing::keccak_256(bytes));
-	Some((commitment.block_number, message))
+	Some((commitment.validator_set_id, commitment.block_number, message))
 }
 
 impl BeefyAuthorityId for Public {
@@ -116,16 +137,16 @@ impl BeefyAuthorityId for Public {
 		store: KeystorePtr,
 		msg: &[u8],
 	) -> Result<Option<impl AsRef<[u8]> + fmt::Debug>, Error> {
-		let (height, message) = signing_input(msg)
+		let (set_id, height, message) = signing_input(msg)
 			.ok_or_else(|| Error::ValidationError("Invalid BEEFY commitment".into()))?;
 		store
 			.beefy_xmss()
 			.ok_or(Error::KeyNotSupported(BEEFY_KEY_TYPE))?
-			.sign(&self.0, height, &message)
+			.sign(&self.0, set_id, height, &message)
 	}
 
 	fn verify(&self, signature: &Signature, msg: &[u8]) -> bool {
-		let Some((height, message)) = signing_input(msg) else { return false };
+		let Some((_, height, message)) = signing_input(msg) else { return false };
 		let sig = LeanXmssSignature::from_bytes(&signature.0);
 		sig.leaf_index() == height &&
 			lean_xmss::verify(&LeanXmssPublicKey::from_bytes(&self.0), &message, &sig)
@@ -139,7 +160,7 @@ impl AuthorityIdBound for Public {
 impl RuntimeAppPublic for Public {
 	const ID: KeyTypeId = BEEFY_KEY_TYPE;
 	type Signature = Signature;
-	type ProofOfPossession = ();
+	type ProofOfPossession = Signature;
 
 	fn all() -> Vec<Self> {
 		#[cfg(feature = "std")]
@@ -171,13 +192,79 @@ impl RuntimeAppPublic for Public {
 		BeefyAuthorityId::verify(self, signature, msg.as_ref())
 	}
 
-	fn generate_proof_of_possession(&mut self, _: &[u8]) -> Option<()> {
+	fn generate_proof_of_possession(&mut self, _owner: &[u8]) -> Option<Signature> {
+		#[cfg(feature = "std")]
+		{
+			sp_keystore::xmss::current()?
+				.beefy_xmss()?
+				.prove_ownership(&self.0, &ownership_message(_owner))
+				.map(Signature)
+		}
+		#[cfg(not(feature = "std"))]
 		None
 	}
-	fn verify_proof_of_possession(&self, _: &[u8], _: &()) -> bool {
-		false
+
+	fn verify_proof_of_possession(&self, owner: &[u8], proof: &Signature) -> bool {
+		lean_xmss::verify(
+			&LeanXmssPublicKey::from_bytes(&self.0),
+			&ownership_message(owner),
+			&LeanXmssSignature::from_bytes(&proof.0),
+		)
 	}
+
 	fn to_raw_vec(&self) -> Vec<u8> {
 		self.0.to_vec()
+	}
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+	use super::*;
+	use crate::{known_payloads::MMR_ROOT_ID, Payload};
+	use sp_keystore::{testing::MemoryKeystore, KeystoreExt};
+
+	#[test]
+	fn a_second_payload_would_change_the_message_for_the_same_mmr_root() {
+		let mut vote = Commitment {
+			payload: Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]),
+			block_number: 100u32,
+			validator_set_id: 3,
+		};
+		assert!(signing_input(&vote.encode()).is_some());
+		vote.payload = vote.payload.push_raw(*b"zz", vec![1]);
+		assert!(signing_input(&vote.encode()).is_none());
+	}
+
+	#[test]
+	fn queued_set_and_ownership_cannot_reuse_a_voting_leaf() {
+		let store: KeystorePtr = MemoryKeystore::new().into();
+		let keys = store.beefy_xmss().expect("memory store supports XMSS; qed");
+		let mut current = Public(keys.generate(3, 100..=102).expect("valid range; qed"));
+		let next = Public(keys.generate(4, 102..=104).expect("valid range; qed"));
+		assert_ne!(current, next);
+		let mut ext = sp_io::TestExternalities::default();
+		ext.register_extension(KeystoreExt::from(store));
+		ext.execute_with(|| {
+			let vote = |height: u32, set: u64| {
+				Commitment {
+					payload: Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]),
+					block_number: height,
+					validator_set_id: set,
+				}
+				.encode()
+			};
+			let pop = current.generate_proof_of_possession(b"alice").expect("first proof; qed");
+			assert!(current.verify_proof_of_possession(b"alice", &pop));
+			assert!(!current.verify_proof_of_possession(b"bob", &pop));
+			assert!(current.generate_proof_of_possession(b"bob").is_none());
+			assert!(current.sign(&vote(99, 3)).is_none());
+			assert!(current.sign(&vote(100, 3)).is_some());
+			assert_eq!(current.generate_proof_of_possession(b"alice"), Some(pop));
+			assert!(next.sign(&vote(102, 3)).is_none());
+			assert!(current.sign(&vote(102, 4)).is_none());
+			assert!(next.sign(&vote(102, 4)).is_some());
+			// A delayed vote still uses the old set's key.
+			assert!(current.sign(&vote(101, 3)).is_some());
+		});
 	}
 }

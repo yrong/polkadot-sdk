@@ -164,7 +164,7 @@ pub mod tests {
 
 		let store = keystore();
 		let keys = store.beefy_xmss().expect("memory store has XMSS enabled; qed");
-		let key = Public(keys.generate(100..=101).expect("nonempty range; qed"));
+		let key = Public(keys.generate(3, 100..=101).expect("nonempty range; qed"));
 		let signer = BeefyKeystore::<AuthorityId>::from(Some(store));
 		assert_eq!(signer.authority_id(&[key]), Some(key));
 		assert_eq!(signer.public_keys().expect("memory store is available; qed"), vec![key]);
@@ -181,10 +181,13 @@ pub mod tests {
 		assert_eq!(&sig.0[..4], &100u32.to_le_bytes());
 		assert!(BeefyKeystore::verify(&key, &sig, &msg));
 		assert_eq!(signer.sign(&key, &msg).expect("same commitment at a valid height; qed"), sig);
-		vote.validator_set_id += 1;
+		vote.payload = Payload::from_single_entry(MMR_ROOT_ID, vec![8; 32]);
 		assert!(!BeefyKeystore::verify(&key, &sig, &vote.encode()));
 		assert!(signer.sign(&key, &vote.encode()).is_err());
 		vote.block_number += 1;
+		vote.validator_set_id += 1;
+		assert!(signer.sign(&key, &vote.encode()).is_err());
+		vote.validator_set_id -= 1;
 		assert!(signer.sign(&key, &vote.encode()).is_ok());
 		assert!(signer.sign(&key, &msg).is_err());
 		vote.block_number += 1;
