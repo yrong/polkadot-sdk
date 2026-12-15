@@ -53,6 +53,7 @@ members = [
 	"bridges/snowbridge/primitives/beacon",
 	"bridges/snowbridge/primitives/core",
 	"bridges/snowbridge/primitives/inbound-queue",
+	"bridges/snowbridge/primitives/leanvm",
 	"bridges/snowbridge/primitives/merkle-tree",
 	"bridges/snowbridge/primitives/outbound-queue",
 	"bridges/snowbridge/primitives/verification",

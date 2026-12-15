@@ -24782,6 +24782,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "snowbridge-leanvm-verifier"
+version = "0.1.0"
+
+[[package]]
 name = "snowbridge-merkle-tree"
 version = "0.2.0"
 dependencies = [
