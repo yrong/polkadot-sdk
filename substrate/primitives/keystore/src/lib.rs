@@ -24,6 +24,9 @@ extern crate alloc;
 #[cfg(feature = "std")]
 pub mod testing;
 
+#[cfg(all(feature = "xmss-experimental", feature = "std"))]
+pub mod xmss;
+
 #[cfg(feature = "bandersnatch-experimental")]
 use sp_core::bandersnatch;
 #[cfg(feature = "bls-experimental")]
@@ -64,6 +67,12 @@ impl std::error::Error for Error {}
 
 /// Something that generates, stores and provides access to secret keys.
 pub trait Keystore: Send + Sync {
+	/// Optional in-memory BEEFY signer. Stateful keys cannot use generic seed-based signing.
+	#[cfg(all(feature = "xmss-experimental", feature = "std"))]
+	fn beefy_xmss(&self) -> Option<&xmss::Keys> {
+		None
+	}
+
 	/// Returns all the sr25519 public keys for the given key type.
 	fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public>;
 
@@ -453,6 +462,11 @@ pub trait Keystore: Send + Sync {
 }
 
 impl<T: Keystore + ?Sized> Keystore for Arc<T> {
+	#[cfg(all(feature = "xmss-experimental", feature = "std"))]
+	fn beefy_xmss(&self) -> Option<&xmss::Keys> {
+		(**self).beefy_xmss()
+	}
+
 	fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public> {
 		(**self).sr25519_public_keys(key_type)
 	}

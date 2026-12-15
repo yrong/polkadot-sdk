@@ -44,7 +44,10 @@ use sp_core::{bls381, ecdsa_bls381, KeccakHasher, proof_of_possession::ProofOfPo
 use crate::{Error, Result};
 
 /// A local based keystore that is either memory-based or filesystem-based.
-pub struct LocalKeystore(RwLock<KeystoreInner>);
+pub struct LocalKeystore(
+	RwLock<KeystoreInner>,
+	#[cfg(feature = "xmss-experimental")] sp_keystore::xmss::Keys,
+);
 
 impl LocalKeystore {
 	/// Create a local keystore from filesystem.
@@ -57,13 +60,21 @@ impl LocalKeystore {
 	/// correct private key. See [`SecretUri`](sp_core::crypto::SecretUri) for more information.
 	pub fn open<T: Into<PathBuf>>(path: T, password: Option<SecretString>) -> Result<Self> {
 		let inner = KeystoreInner::open(path, password)?;
-		Ok(Self(RwLock::new(inner)))
+		Ok(Self(
+			RwLock::new(inner),
+			#[cfg(feature = "xmss-experimental")]
+			Default::default(),
+		))
 	}
 
 	/// Create a local keystore in memory.
 	pub fn in_memory() -> Self {
 		let inner = KeystoreInner::new_in_memory();
-		Self(RwLock::new(inner))
+		Self(
+			RwLock::new(inner),
+			#[cfg(feature = "xmss-experimental")]
+			Default::default(),
+		)
 	}
 
 	/// Get a key pair for the given public key.
@@ -160,6 +171,11 @@ impl LocalKeystore {
 }
 
 impl Keystore for LocalKeystore {
+	#[cfg(feature = "xmss-experimental")]
+	fn beefy_xmss(&self) -> Option<&sp_keystore::xmss::Keys> {
+		Some(&self.1)
+	}
+
 	/// Insert a new secret key.
 	///
 	/// WARNING: if the secret keypair has been manually generated using a password
@@ -177,13 +193,25 @@ impl Keystore for LocalKeystore {
 	}
 
 	fn keys(&self, key_type: KeyTypeId) -> std::result::Result<Vec<Vec<u8>>, TraitError> {
-		self.0.read().raw_public_keys(key_type).map_err(|e| e.into())
+		let keys = self.0.read().raw_public_keys(key_type)?;
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == sp_core::crypto::key_types::BEEFY {
+			return Ok(keys
+				.into_iter()
+				.chain(self.1.public_keys().into_iter().map(Vec::from))
+				.collect());
+		}
+		Ok(keys)
 	}
 
 	fn has_keys(&self, public_keys: &[(Vec<u8>, KeyTypeId)]) -> bool {
-		public_keys
-			.iter()
-			.all(|(p, t)| self.0.read().key_phrase_by_type(p, *t).ok().flatten().is_some())
+		public_keys.iter().all(|(p, t)| {
+			#[cfg(feature = "xmss-experimental")]
+			if *t == sp_core::crypto::key_types::BEEFY && p.len() == 40 {
+				return self.1.contains(p);
+			}
+			self.0.read().key_phrase_by_type(p, *t).ok().flatten().is_some()
+		})
 	}
 
 	fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public> {
