@@ -1568,6 +1568,24 @@ fn integrity_bound_covers_encoded_channel_and_register_items() {
 }
 
 #[test]
+fn inherent_overhead_covers_the_framing_of_a_mixed_bare_extrinsic() {
+	use frame_system::mocking::MockUncheckedExtrinsic;
+
+	let payloads =
+		vec![vec![0u8; QueueMaxLen::get() as usize]; MaxInboundMessagesPerItem::get() as usize];
+	let read = LossyRead { frontier: MmrFrontier::new(), payload: open_register().encode() };
+	let data = MessagingInherentData {
+		channels: BTreeMap::from([(in_channel(), payloads)]),
+		registers: BTreeMap::from([(out_channel(), read)]),
+		..Default::default()
+	};
+	let items: usize = data.channels.iter().map(|item| item.encoded_size()).sum::<usize>() +
+		data.registers.iter().map(|item| item.encoded_size()).sum::<usize>();
+	let xt = MockUncheckedExtrinsic::<Test>::new_bare(Call::<Test>::enact_messages { data }.into());
+	assert!((xt.encoded_size() - items) as u64 <= inherent_overhead::<Test>().proof_size());
+}
+
+#[test]
 fn mixed_inherent_fits_the_weight_booked_for_its_bare_extrinsic() {
 	use frame_support::dispatch::GetDispatchInfo;
 	use frame_system::mocking::MockUncheckedExtrinsic;

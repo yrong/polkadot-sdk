@@ -889,7 +889,7 @@ fn enact_weight<T: Config>(data: &MessagingInherentData) -> Weight {
 /// The mandatory base weight plus the bare extrinsic framing outside the encoded items.
 fn inherent_overhead<T: Config>() -> Weight {
 	// Reserve space for the extrinsic and map length prefixes, version byte and call indices.
-	let framing = 4 * Compact::<u32>::max_encoded_len() + 3;
+	let framing = 3 * Compact::<u32>::max_encoded_len() + 3;
 	T::BlockWeights::get()
 		.get(frame_support::dispatch::DispatchClass::Mandatory)
 		.base_extrinsic
