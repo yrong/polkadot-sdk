@@ -590,6 +590,12 @@ impl pallet_asset_conversion::Config for Runtime {
 parameter_types! {
 	pub const ReservedXcmpWeight: Weight = MAXIMUM_BLOCK_WEIGHT.saturating_div(4);
 	pub const ReservedDmpWeight: Weight = MAXIMUM_BLOCK_WEIGHT.saturating_div(4);
+	/// Spec-msg inherents are proof-bound: half the proof fits a full inherent at the client's
+	/// payload budget, while a quarter of the ref time is ample.
+	pub const SpecMsgInherentWeight: Weight = Weight::from_parts(
+		MAXIMUM_BLOCK_WEIGHT.ref_time() / 4,
+		MAXIMUM_BLOCK_WEIGHT.proof_size() / 2,
+	);
 	pub const RelayOrigin: AggregateMessageOrigin = AggregateMessageOrigin::Parent;
 }
 
@@ -697,7 +703,7 @@ impl sp_runtime::traits::Convert<u32, Weight> for SpecMsgEnqueueWeight {
 
 impl cumulus_pallet_spec_messaging::Config for Runtime {
 	type SelfParaId = ParachainInfo;
-	type MaxInherentWeight = ReservedXcmpWeight;
+	type MaxInherentWeight = SpecMsgInherentWeight;
 	type MigrationServiceWeight = ();
 	type MaxInFlight = ConstU32<128>;
 	// Bound the work from hook-driven sends, which can run without a block-room check.
