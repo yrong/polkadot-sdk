@@ -19,10 +19,10 @@
 //!
 //! [`resolve_session`] is shared by the build path (block_builder_task) and the resubmission
 //! backfill task. [`run_resubmission_backfill`] is the task that records resubmission entries for
-//! blocks imported at the tip (built by other collators), doing the relay-chain queries off the
+//! unfinalized imported blocks, doing the relay-chain queries off the
 //! block-import path.
 
-use super::SlotBasedBlockImportHandle;
+use super::{block_import::BACKFILL_CAPACITY, SlotBasedBlockImportHandle};
 use cumulus_client_resubmission_store::{
 	prepare_resubmission_aux_data, prune_finalized_entries, prune_missed_finalized_entries,
 };
@@ -34,12 +34,12 @@ use cumulus_primitives_core::{
 	CumulusDigestItem, ParaId, RelayBlockIdentifier,
 };
 use cumulus_relay_chain_interface::{RelayChainError, RelayChainInterface};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use sc_client_api::{backend::AuxStore, BlockchainEvents};
 use sp_api::StorageProof;
 use sp_blockchain::HeaderBackend;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT};
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 const LOG_TARGET: &str = "aura::resubmission";
 
@@ -103,23 +103,18 @@ async fn resolve_relay_parent<R: RelayChainInterface + ?Sized>(
 	}
 }
 
-/// Maintain the resubmission store for blocks imported at the tip.
-///
-/// Receives imported `(block, storage proof)` pairs from the [`SlotBasedBlockImportHandle`] and
-/// records a resubmission entry for each via [`backfill_resubmission_entry`], and prunes entries as
-/// blocks are finalized.
+/// Record recovery data for unfinalized imports, with relay queries off the import path.
 pub(crate) async fn run_resubmission_backfill<Block, RClient, Client>(
 	mut block_import_handle: SlotBasedBlockImportHandle<Block>,
 	relay_client: RClient,
 	para_client: Arc<Client>,
 	para_id: ParaId,
+	relay_slot: Duration,
 ) where
 	Block: BlockT,
 	RClient: RelayChainInterface,
 	Client: AuxStore + HeaderBackend<Block> + BlockchainEvents<Block>,
 {
-	// Reclaim entries for blocks that were finalized without their prune being observed (e.g. while
-	// the node was down). The notification stream below only covers finalizations from now on.
 	if let Err(err) = prune_missed_finalized_entries::<Block, _>(&*para_client) {
 		tracing::warn!(
 			target: LOG_TARGET,
@@ -130,61 +125,68 @@ pub(crate) async fn run_resubmission_backfill<Block, RClient, Client>(
 
 	let mut finality_notifications = para_client.finality_notification_stream();
 
-	tracing::debug!(
-		target: LOG_TARGET,
-		"Resubmission backfill task started; awaiting imported blocks.",
-	);
+	let mut relay_imports = relay_client
+		.import_notification_stream()
+		.await
+		.unwrap_or_else(|_| Box::pin(futures::stream::pending()))
+		.fuse();
+	// The relay client can import headers silently during initial sync.
+	let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + relay_slot, relay_slot);
+	retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	let mut pending = VecDeque::<(Block::Header, Arc<StorageProof>)>::new();
 
 	loop {
-		let import_fut = block_import_handle.next().fuse();
-		let notification_fut = finality_notifications.next().fuse();
-		futures::pin_mut!(import_fut, notification_fut);
-
-		futures::select! {
-			maybe_notification = notification_fut => {
-				let Some(notification) = maybe_notification else {
-					// The finality stream ended; nothing left to prune.
-					break;
-				};
-
+		tokio::select! {
+			notification = finality_notifications.next() => {
+				let Some(notification) = notification else { break };
+				pending.retain(|(header, _)| *header.number() > *notification.header.number() &&
+					!notification.stale_blocks.iter().any(|b| b.hash == header.hash()));
 				if let Err(err) = prune_finalized_entries(&*para_client, &notification) {
-					tracing::warn!(
-						target: LOG_TARGET,
-						?err,
-						"Failed to prune finalized resubmission entries.",
-					);
+					tracing::warn!(target: LOG_TARGET, ?err, "Failed to prune finalized resubmission entries.");
 				}
 			},
-			(block, proof) = import_fut => {
-				tracing::trace!(
-					target: LOG_TARGET,
-					block_hash = ?block.header().hash(),
-					number = ?block.header().number(),
-					"Backfilling resubmission entry for imported block.",
-				);
-				backfill_resubmission_entry(
-					&relay_client,
-					&*para_client,
-					block.header(),
-					proof,
-					para_id,
-				)
-				.await;
+			Some(_) = relay_imports.next() => {},
+			_ = retry.tick(), if !pending.is_empty() => {},
+			(block, proof) = block_import_handle.next() => {
+				if let Some(entry) = backfill_resubmission_entry::<Block, _, _>(
+					&relay_client, &*para_client, block.deconstruct().0, proof, para_id,
+				).await {
+					if pending.len() == BACKFILL_CAPACITY {
+						pending.pop_front();
+					}
+					pending.push_back(entry);
+				}
+				continue;
 			},
+		}
+
+		// Make one pass so a missing parent cannot hold up an unrelated bundle.
+		for _ in 0..pending.len() {
+			let (header, proof) = pending.pop_front().expect("one pass over queued entries; qed");
+			if let Some(entry) = backfill_resubmission_entry::<Block, _, _>(
+				&relay_client,
+				&*para_client,
+				header,
+				proof,
+				para_id,
+			)
+			.await
+			{
+				pending.push_back(entry);
+			}
 		}
 	}
 }
 
-/// Resolve the relay-chain data an entry needs and write it to the aux store.
-///
-/// Finalized blocks are skipped
+/// Return the entry for retry only while its relay parent is unavailable.
 async fn backfill_resubmission_entry<Block, R, Client>(
 	relay_client: &R,
 	para_client: &Client,
-	header: &Block::Header,
+	header: Block::Header,
 	proof: Arc<StorageProof>,
 	para_id: ParaId,
-) where
+) -> Option<(Block::Header, Arc<StorageProof>)>
+where
 	Block: BlockT,
 	R: RelayChainInterface + ?Sized,
 	Client: AuxStore + HeaderBackend<Block>,
@@ -199,29 +201,26 @@ async fn backfill_resubmission_entry<Block, R, Client>(
 			?number,
 			"Imported block is already finalized; no resubmission entry needed.",
 		);
-		return;
+		return None;
 	}
 
 	let Some(relay_block_identifier) =
 		CumulusDigestItem::find_relay_block_identifier(header.digest())
 	else {
 		tracing::trace!(target: LOG_TARGET, ?block_hash, "Imported block has no relay block identifier; skipping.");
-		return;
+		return None;
 	};
 
-	let relay_parent_header =
-		match resolve_relay_parent(relay_client, &relay_block_identifier).await {
-			Ok(header) => header,
-			Err(err) => {
-				tracing::debug!(
-					target: LOG_TARGET,
-					?block_hash,
-					?err,
-					"Could not resolve relay parent; skipping resubmission entry.",
-				);
-				return;
-			},
-		};
+	let relay_parent_header = match resolve_relay_parent(relay_client, &relay_block_identifier)
+		.await
+	{
+		Ok(header) => header,
+		Err(ResubmissionError::HeaderUnavailable(_)) => return Some((header, proof)),
+		Err(err) => {
+			tracing::debug!(target: LOG_TARGET, ?block_hash, ?err, "Could not resolve relay parent; skipping resubmission entry.");
+			return None;
+		},
+	};
 	let relay_parent = relay_parent_header.hash();
 
 	let relay_parent_session = match resolve_session(relay_client, relay_parent).await {
@@ -233,7 +232,7 @@ async fn backfill_resubmission_entry<Block, R, Client>(
 				?err,
 				"Could not resolve relay-parent session; skipping resubmission entry.",
 			);
-			return;
+			return None;
 		},
 	};
 	if number <= para_client.info().finalized_number {
@@ -243,7 +242,7 @@ async fn backfill_resubmission_entry<Block, R, Client>(
 			?number,
 			"Block finalized while resolving relay data; dropping resubmission entry.",
 		);
-		return;
+		return None;
 	}
 
 	// Capture `max_pov_size` for the stored entry, so resubmission can rebuild the block's PVD.
@@ -258,7 +257,7 @@ async fn backfill_resubmission_entry<Block, R, Client>(
 				?block_hash,
 				"Could not fetch max_pov_size for relay parent; skipping resubmission entry.",
 			);
-			return;
+			return None;
 		},
 	};
 
@@ -284,5 +283,254 @@ async fn backfill_resubmission_entry<Block, R, Client>(
 			?err,
 			"Failed to store resubmission entry for imported block.",
 		),
+	}
+	None
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{super::tests::TestRelayClient, *};
+	use codec::Encode;
+	use cumulus_client_resubmission_store::ResubmissionStore;
+	use cumulus_primitives_core::{
+		rpsr_digest::relay_parent_storage_root_item, BlockBundleInfo, CoreInfo,
+	};
+	use cumulus_test_client::{
+		runtime::Block, BuildBlockBuilder, Client, TestClientBuilder, TestClientBuilderExt,
+	};
+	use cumulus_test_relay_sproof_builder::RelayStateSproofBuilder;
+	use futures::{channel::mpsc, poll};
+	use sc_client_api::backend::Finalizer;
+	use sc_consensus::{
+		BlockImport, BlockImportParams, ForkChoiceStrategy, StateAction, StorageChanges,
+	};
+	use sp_consensus::BlockOrigin;
+	use std::collections::HashMap;
+
+	fn relay() -> (TestRelayClient, mpsc::UnboundedSender<RelayHeader>, RelayHeader) {
+		let old = RelayHeader::new(
+			63,
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+		);
+		let parent = RelayHeader::new(
+			64,
+			Default::default(),
+			RelayHash::repeat_byte(1),
+			old.hash(),
+			Default::default(),
+		);
+		let mut client = TestRelayClient::new_with_best(
+			HashMap::from([(old.hash(), old.clone()), (parent.hash(), parent.clone())]),
+			old.hash(),
+		);
+		let (tx, rx) = mpsc::unbounded();
+		*client.import_notifications.lock().unwrap() = Some(Box::pin(rx));
+		client.set_best_hash(Some(old.hash()));
+		(client, tx, parent)
+	}
+
+	fn waiting_block(number: u32, parent: &RelayHeader) -> Block {
+		let header = <Block as BlockT>::Header::new(
+			number.into(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			sp_runtime::Digest {
+				logs: vec![relay_parent_storage_root_item(parent.state_root, parent.number)],
+			},
+		);
+		Block::new(header, Vec::new())
+	}
+
+	#[tokio::test]
+	async fn backfill_retains_proof_until_relay_header_arrives() {
+		let client = Arc::new(TestClientBuilder::default().build());
+		let (mut relay, mut imports, parent) = relay();
+		let block = waiting_block(1, &parent);
+		let hash = block.header().hash();
+		let proof = Arc::new(StorageProof::new(vec![vec![1, 2, 3]]));
+		let store = ResubmissionStore::<Block, _>::new(client.clone());
+		let (tx, handle) = SlotBasedBlockImportHandle::channel();
+		let backfill = run_resubmission_backfill(
+			handle,
+			relay.clone(),
+			client,
+			2000.into(),
+			Duration::from_secs(6),
+		);
+		futures::pin_mut!(backfill);
+		tx.send((block, proof.clone())).expect("backfill is alive; qed");
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(store.load(hash).expect("store lookup succeeds; qed").is_none());
+
+		relay.set_best_hash(Some(parent.hash()));
+		imports.start_send(parent.clone()).expect("relay subscriber is alive; qed");
+		assert!(poll!(&mut backfill).is_pending());
+		let entry = store
+			.load(hash)
+			.expect("store lookup succeeds; qed")
+			.expect("proof was retained; qed");
+		assert_eq!(entry.proof, proof);
+		assert_eq!(entry.relay_parent_header, parent);
+		assert_eq!(entry.relay_parent_session, 1);
+		assert_eq!(entry.max_pov_size, 1024 * 1024);
+	}
+
+	#[tokio::test]
+	async fn backfill_rejects_a_relay_header_from_another_fork() {
+		let client = Arc::new(TestClientBuilder::default().build());
+		let (mut relay, _imports, parent) = relay();
+		relay.set_best_hash(Some(parent.hash()));
+		let mut wrong = parent;
+		wrong.state_root = RelayHash::repeat_byte(2);
+		let header = waiting_block(1, &wrong).deconstruct().0;
+		let hash = header.hash();
+		let retry = backfill_resubmission_entry::<Block, _, _>(
+			&relay,
+			&*client,
+			header,
+			Arc::new(StorageProof::empty()),
+			2000.into(),
+		)
+		.await;
+		assert!(retry.is_none());
+		assert!(ResubmissionStore::<Block, _>::new(client)
+			.load(hash)
+			.expect("store lookup succeeds; qed")
+			.is_none());
+	}
+
+	async fn imported_header(client: &Client, parent: &RelayHeader) -> <Block as BlockT>::Header {
+		let mut sproof = RelayStateSproofBuilder::default();
+		sproof.para_id = cumulus_test_client::runtime::PARACHAIN_ID.into();
+		sproof.included_para_head = Some(
+			client
+				.header(client.info().genesis_hash)
+				.expect("header lookup succeeds; qed")
+				.expect("genesis exists; qed")
+				.encode()
+				.into(),
+		);
+		let built = client
+			.init_block_builder_builder()
+			.with_relay_sproof_builder(sproof)
+			.with_pre_digests(vec![
+				relay_parent_storage_root_item(parent.state_root, parent.number),
+				CumulusDigestItem::CoreInfo(CoreInfo {
+					selector: 0.into(),
+					claim_queue_offset: 0.into(),
+					number_of_cores: 1.into(),
+				})
+				.to_digest_item(),
+				CumulusDigestItem::BlockBundleInfo(BlockBundleInfo { index: 0, is_last: true })
+					.to_digest_item(),
+			])
+			.build()
+			.block_builder
+			.build()
+			.expect("test block builds; qed");
+		let (header, body) = built.block.deconstruct();
+		let mut params = BlockImportParams::new(BlockOrigin::Own, header.clone());
+		params.body = Some(body);
+		params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		params.state_action =
+			StateAction::ApplyChanges(StorageChanges::Changes(built.storage_changes));
+		client.import_block(params).await.expect("test block imports; qed");
+		header
+	}
+
+	#[tokio::test]
+	async fn silent_relay_sync_retries_waiting_proofs_without_blocking_ready_blocks() {
+		let client = Arc::new(TestClientBuilder::default().build());
+		let (mut relay, _imports, parent) = relay();
+		let old = relay
+			.header(BlockId::Hash(parent.parent_hash))
+			.await
+			.expect("mock header lookup succeeds; qed")
+			.expect("old header exists; qed");
+		let store = ResubmissionStore::<Block, _>::new(client.clone());
+		let (tx, handle) = SlotBasedBlockImportHandle::channel();
+		let slot = Duration::from_millis(10);
+		let backfill = run_resubmission_backfill(handle, relay.clone(), client, 2000.into(), slot);
+		futures::pin_mut!(backfill);
+		let blocks = [waiting_block(1, &parent), waiting_block(2, &parent), waiting_block(3, &old)];
+		for block in &blocks {
+			tx.send((block.clone(), Arc::new(StorageProof::empty())))
+				.expect("backfill is alive; qed");
+		}
+		let stored = |block: &Block| {
+			store.load(block.header().hash()).expect("store read succeeds; qed").is_some()
+		};
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(stored(&blocks[2]));
+		tokio::time::sleep(slot * 2).await;
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(!stored(&blocks[0]) && !stored(&blocks[1]));
+		relay.set_best_hash(Some(parent.hash()));
+		tokio::time::sleep(slot * 2).await;
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(blocks.iter().all(stored));
+	}
+
+	#[tokio::test]
+	async fn pending_proofs_evict_the_oldest_at_capacity() {
+		let client = Arc::new(TestClientBuilder::default().build());
+		let (mut relay, mut imports, parent) = relay();
+		let store = ResubmissionStore::<Block, _>::new(client.clone());
+		let (tx, handle) = SlotBasedBlockImportHandle::channel();
+		let backfill = run_resubmission_backfill(
+			handle,
+			relay.clone(),
+			client,
+			2000.into(),
+			Duration::from_secs(6),
+		);
+		futures::pin_mut!(backfill);
+		for n in 1..=BACKFILL_CAPACITY + 1 {
+			tx.send((waiting_block(n as u32, &parent), Arc::new(StorageProof::empty())))
+				.expect("backfill is alive; qed");
+			assert!(poll!(&mut backfill).is_pending());
+		}
+		relay.set_best_hash(Some(parent.hash()));
+		imports.start_send(parent.clone()).expect("relay subscriber is alive; qed");
+		assert!(poll!(&mut backfill).is_pending());
+		for n in 1..=BACKFILL_CAPACITY + 1 {
+			let hash = waiting_block(n as u32, &parent).header().hash();
+			assert_eq!(store.load(hash).expect("store lookup succeeds; qed").is_some(), n != 1);
+		}
+	}
+
+	#[tokio::test]
+	async fn finality_releases_a_proof_waiting_for_its_relay_header() {
+		let client = Arc::new(TestClientBuilder::default().build());
+		let (relay, _imports, parent) = relay();
+		let header = imported_header(&client, &parent).await;
+		let (tx, handle) = SlotBasedBlockImportHandle::channel();
+		let proof = Arc::new(StorageProof::empty());
+		let weak = Arc::downgrade(&proof);
+		tx.send((Block::new(header.clone(), Vec::new()), proof))
+			.expect("backfill is alive; qed");
+		let backfill = run_resubmission_backfill(
+			handle,
+			relay,
+			client.clone(),
+			2000.into(),
+			Duration::from_secs(6),
+		);
+		futures::pin_mut!(backfill);
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(weak.upgrade().is_some());
+		client
+			.finalize_block(header.hash(), None, true)
+			.expect("test block finalizes; qed");
+		assert!(poll!(&mut backfill).is_pending());
+		assert!(weak.upgrade().is_none());
+		assert!(ResubmissionStore::<Block, _>::new(client.clone())
+			.load(header.hash())
+			.expect("store lookup succeeds; qed")
+			.is_none());
 	}
 }
