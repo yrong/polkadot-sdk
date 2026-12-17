@@ -10,8 +10,8 @@
 //! tested in [`discovery`].
 //!
 //! The tests are grouped by category: [`delivery`], [`lifecycle`], [`recovery`], [`relay_faults`],
-//! [`latency`], [`discovery`] and [`asset_hub`]. They share the network in [`network`], the step
-//! driver in [`steps`], and the helpers in [`channels`], [`calls`], [`reads`] and [`checks`].
+//! [`joint_enactment`], [`latency`], [`discovery`] and [`asset_hub`]. They share [`network`],
+//! [`steps`], [`channels`], [`calls`], [`reads`] and [`checks`].
 
 use crate::utils::initialize_network;
 use anyhow::anyhow;
@@ -70,6 +70,7 @@ use steps::*;
 mod asset_hub;
 mod delivery;
 mod discovery;
+mod joint_enactment;
 mod latency;
 mod lifecycle;
 mod recovery;

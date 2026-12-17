@@ -1451,3 +1451,35 @@ fn a_backlog_is_consumed_without_waiting_while_the_source_hangs() {
 	chain.block(&receiver);
 	assert_eq!(chain.frontier.leaf_count(), 2, "the held backlog is consumed");
 }
+
+#[test]
+fn one_pending_root_must_cover_both_data_and_registers() {
+	use crate::relay::SourceRoots;
+	let sender = Sender::new();
+	let included =
+		sender.author(vec![(lane(0), payloads(1, 3)), (ack(US), vec![register(0).encode()])]);
+	let first = sender.author(vec![(lane(0), payloads(2, 2))]);
+	let last = sender.author(vec![(ack(US), vec![register(1).encode()])]);
+	let receiver = receiver(&sender, Budget { max_payloads: 2, ..Budget::default() });
+	let mut chain = Chain::default();
+	let roots = SourceRoots { included, pending: vec![first, last] };
+	block_on(receiver.on_roots(source(), &roots, &chain.wants()));
+	let record = chain.block(&receiver);
+	assert_eq!(chain.frontier.leaf_count(), 2);
+	assert_eq!(chain.register, Some(register(1)));
+	let records = [record];
+	let assemble = |pending| {
+		let roots = BTreeMap::from([(source(), SourceRoots { included, pending })]);
+		block_on(
+			receiver
+				.assemble_with_roots(&records, &roots, |_| std::future::ready(Ok(vec![included]))),
+		)
+	};
+	let lifts = assemble(vec![first, last]).expect("the last root covers both streams; qed");
+	let requires = build_requires(&records, &lifts)
+		.expect("valid lifts; qed")
+		.expect("consuming block; qed");
+	assert_eq!(requires.get(source()), Some(&last));
+	assert!(assemble(vec![first]).is_err());
+	assert!(assemble(vec![first, last]).is_ok());
+}

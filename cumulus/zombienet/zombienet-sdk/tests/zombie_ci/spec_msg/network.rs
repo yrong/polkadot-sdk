@@ -97,6 +97,8 @@ pub(super) enum NetworkMode {
 		para: u32,
 		gate: std::path::PathBuf,
 	},
+	/// Withhold sender availability and allow the receiver to consume backed roots.
+	JointEnactment(std::path::PathBuf),
 	/// The sender chain also has [`HIDDEN_NODE`], a full node that publishes no provider record on
 	/// the relay chain DHT (`--no-dht-bootnode`): only the sender's own DHT knows it.
 	HiddenSenderNode,
@@ -128,14 +130,18 @@ pub(super) async fn spawn_network(
 		nodes.push((THIRD, "eve", 30_502, 30_513));
 	}
 	// `with_args` replaces the default arguments.
-	let gate: Option<Vec<zombienet_sdk::Arg>> = match &mode {
-		NetworkMode::Withhold { para, gate } => Some(vec![
+	let withheld = match &mode {
+		NetworkMode::Withhold { para, gate } => Some((*para, gate)),
+		NetworkMode::JointEnactment(gate) => Some((SENDER, gate)),
+		_ => None,
+	};
+	let gate: Option<Vec<zombienet_sdk::Arg>> = withheld.map(|(para, gate)| {
+		vec![
 			"-lparachain=debug,runtime::inclusion=debug,runtime::inclusion-inherent=debug,MALUS=info".into(),
 			("--withhold-para", para.to_string().as_str()).into(),
 			("--availability-gate", gate.to_string_lossy().as_ref()).into(),
-		]),
-		_ => None,
-	};
+		]
+	});
 	let mut genesis = serde_json::json!({
 		"configuration": { "config": { "scheduler_params": {
 			"num_cores": 2, "max_validators_per_core": 1
@@ -200,6 +206,9 @@ pub(super) async fn spawn_network(
 			("--authoring", "slot-based").into(),
 			("--enable-spec-msg").into(),
 		];
+		if id == RECEIVER && matches!(mode, NetworkMode::JointEnactment(_)) {
+			args.push("--spec-msg-optimistic".into());
+		}
 		if mode == NetworkMode::RelayForks {
 			// A relay reorg can leave the next core building on a losing parachain fork.
 			args.push(("--state-pruning", "archive").into());

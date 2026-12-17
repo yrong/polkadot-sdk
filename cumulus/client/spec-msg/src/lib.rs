@@ -23,7 +23,7 @@
 //!   [`protocol_name`].
 //! - [`fetch()`]: the requester, which verifies each response before accepting it.
 //! - [`run_backfill`]: restores a seeded archive's missing history from its own peers.
-//! - [`Receiver`]: fetches under each source's newest included root, keeps what verifies, builds
+//! - [`Receiver`]: fetches under each source's newest eligible root, keeps what verifies, builds
 //!   the messaging inherent within a [`Budget`] and assembles each candidate's lifts.
 //! - [`run_receiver`] and [`provider`]: its ties to the chain and collator.
 

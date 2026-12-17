@@ -300,7 +300,9 @@ struct BundleBlock {
 }
 
 /// The block's index in its PoV's bundle, from the `BlockBundleInfo` pre-runtime digest.
-fn bundle_index(block: &Block<PolkadotConfig, OnlineClient<PolkadotConfig>>) -> Option<u8> {
+pub(super) fn bundle_index(
+	block: &Block<PolkadotConfig, OnlineClient<PolkadotConfig>>,
+) -> Option<u8> {
 	block.header().digest.logs.iter().find_map(|item| match item {
 		DigestItem::PreRuntime(id, payload) if *id == CUMULUS_CONSENSUS_ID => {
 			match CumulusDigestItem::decode_all(&mut &payload[..]).ok()? {

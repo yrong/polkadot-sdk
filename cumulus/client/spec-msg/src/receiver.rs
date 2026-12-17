@@ -15,9 +15,9 @@
 // You should have received a copy of the GNU General Public License
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
-//! The inclusion-tier receiver.
+//! The spec-msg receiver.
 //!
-//! - [`Receiver::on_root`] fetches channel data and `Ack` heads under the newest included root and
+//! - [`Receiver::on_root`] fetches channel data and `Ack` heads under the newest eligible root and
 //!   tries to rebind unfinalized endpoints to it.
 //! - `Receiver::author_with_window` offers only locally provable items within the [`Budget`].
 //! - `Receiver::note_block` tracks unfinalized consumption for resubmission.
@@ -27,6 +27,7 @@ use crate::{
 	fetch::{fetch_head, fetch_range, RequestError, Rotating, Transport},
 	metrics::{FetchKind, Metrics},
 	pool::{Binding, HeadRead, SourcePool},
+	relay::SourceRoots,
 	LOG_TARGET,
 };
 use codec::DecodeAll;
@@ -151,6 +152,7 @@ pub struct Receiver<H, T: ?Sized> {
 	/// Where the next block starts handing out budget.
 	rotation: AtomicUsize,
 	metrics: Metrics,
+	pub(crate) optimistic: bool,
 }
 
 impl<H, T> Receiver<H, T>
@@ -171,7 +173,14 @@ where
 			}),
 			rotation: AtomicUsize::new(0),
 			metrics: Metrics::default(),
+			optimistic: false,
 		}
+	}
+
+	/// Allow backed roots only on a relay that matches dependencies at enactment.
+	pub fn with_optimistic(mut self, enabled: bool) -> Self {
+		self.optimistic = enabled;
+		self
 	}
 
 	/// Record fetch outcomes in the node's shared metrics registry.
@@ -211,10 +220,15 @@ where
 
 	/// A settled root covers the current watches and can prove every live block's endpoint.
 	pub fn is_settled(&self, source: &ParaId, root: &StreamsRoot, wants: &SourceWants) -> bool {
+		self.roots_settled(source, &SourceRoots::included(*root), wants)
+	}
+
+	fn roots_settled(&self, source: &ParaId, roots: &SourceRoots, wants: &SourceWants) -> bool {
 		let state = self.state.lock();
 		let Some(pool) = state.sources.get(source) else { return false };
+		let root = &roots.newest();
 		!pool.forgotten &&
-			pool.newest_root().as_ref() == Some(root) &&
+			pool.roots.iter().rev().take(1 + roots.pending.len()).eq(roots.ordered().rev()) &&
 			wants.registers.keys().all(|id| {
 				let stream = id.peer_ack_stream(self.us).1;
 				pool.heads.get(&stream).is_some_and(|head| head.under == *root)
@@ -228,11 +242,16 @@ where
 	/// Fetch under `source`'s newest included root what `wants` names, and bind the live endpoints.
 	/// Does nothing if `is_settled` already holds.
 	pub async fn on_root(&self, source: ParaId, root: StreamsRoot, wants: &SourceWants) {
-		if self.is_settled(&source, &root, wants) {
+		self.on_roots(source, &SourceRoots::included(root), wants).await
+	}
+
+	pub(crate) async fn on_roots(&self, source: ParaId, roots: &SourceRoots, wants: &SourceWants) {
+		let root = roots.newest();
+		if self.roots_settled(&source, roots, wants) {
 			return;
 		}
 		self.transport.next_round(source);
-		let cached = self.state.lock().sources.entry(source).or_default().push_root(root);
+		let cached = self.state.lock().sources.entry(source).or_default().push_roots(roots);
 		log::debug!(target: LOG_TARGET, "New root {root:?} of {source:?}: fetching");
 		let started = std::time::Instant::now();
 
@@ -326,7 +345,14 @@ where
 			.map(|(stream, end)| (stream, end.clone()))
 			.collect();
 		for (stream, endpoint) in unbound {
-			self.fetch_binding(source, stream, &endpoint, root).await;
+			self.fetch_binding(source, stream, &endpoint, root, None).await;
+		}
+		if !roots.pending.is_empty() {
+			// A stalled optional proof must not hold up the next relay head's round.
+			let bindings = self.bind_earlier(source, roots, wants);
+			futures::pin_mut!(bindings);
+			let deadline = futures_timer::Delay::new(std::time::Duration::from_millis(250));
+			futures::future::select(bindings, deadline).await;
 		}
 
 		log::debug!(
@@ -335,6 +361,50 @@ where
 			if self.is_settled(&source, &root, wants) { "settled" } else { "incomplete" },
 			started.elapsed(),
 		);
+	}
+
+	/// Prepare less speculative lifts in the background. A shorter budget cut can rebase
+	/// the same binding, so authoring and submission need no peer requests.
+	async fn bind_earlier(&self, source: ParaId, roots: &SourceRoots, wants: &SourceWants) {
+		let missing = {
+			let state = self.state.lock();
+			let Some(pool) = state.sources.get(&source) else { return };
+			let newest = roots.newest();
+			let channels = wants.channels.iter().filter_map(|(id, stored)| {
+				let stream = id.sender_data_stream(self.us).1;
+				let (end, _) = ready_prefix(
+					pool,
+					stream,
+					stored,
+					&newest,
+					self.budget.max_payloads as usize,
+					self.budget.max_bytes,
+				)?;
+				Some((stream, end, Some(stored)))
+			});
+			let heads = wants.registers.iter().filter_map(|(id, cursor)| {
+				let stream = id.peer_ack_stream(self.us).1;
+				let head = ready_head(pool, stream, *cursor, &newest)?;
+				Some((stream, extended(&head.frontier, [&head.payload])?, None))
+			});
+			let endpoints: Vec<_> = channels.chain(heads).collect();
+			let mut missing = Vec::new();
+			for &target in roots.ordered().take_while(|r| **r != newest) {
+				for (stream, end) in state.unbound_endpoints(source, target) {
+					missing.push((stream, end.clone(), target, None));
+				}
+				for (stream, end, stored) in &endpoints {
+					if !lifts_to(pool, stream, end, &target) {
+						missing.push((*stream, end.clone(), target, *stored));
+					}
+				}
+			}
+			missing
+		};
+		futures::future::join_all(missing.iter().map(|(stream, end, target, stored)| {
+			self.fetch_binding(source, *stream, end, *target, *stored)
+		}))
+		.await;
 	}
 
 	/// Skip a returning root only if the buffered payloads still prove its full channel head.
@@ -499,9 +569,10 @@ where
 			}
 			let (src, stream) = id.sender_data_stream(self.us);
 			let Some((pool, root)) = source(src) else { continue };
-			if let Some((count, bytes)) =
+			if let Some((end, bytes)) =
 				ready_prefix(pool, stream, stored, root, payloads_left, bytes_left)
 			{
+				let count = (end.leaf_count() - stored.leaf_count()) as usize;
 				let payloads = pool
 					.contiguous_from(&stream, stored.leaf_count())
 					.take(count)
@@ -555,15 +626,36 @@ where
 	pub(crate) async fn author_with_window<Fut>(
 		&self,
 		view: &ChainView,
-		mut roots: BTreeMap<ParaId, StreamsRoot>,
+		snapshots: BTreeMap<ParaId, SourceRoots>,
 		window: impl Fn(ParaId) -> Fut,
 	) -> MessagingInherentData
 	where
 		Fut: std::future::Future<Output = Result<Vec<StreamsRoot>, String>>,
 	{
 		let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
-		let (preferred, queries) = {
+		let (preferred, queries, mut roots) = {
 			let state = self.state.lock();
+			let roots = snapshots
+				.iter()
+				.map(|(source, snapshot)| {
+					let root = if snapshot.pending.is_empty() {
+						snapshot.included
+					} else {
+						state
+							.sources
+							.get(source)
+							.and_then(|pool| {
+								self.ready_root(
+									&view.sources[source],
+									pool,
+									snapshot.ordered().rev(),
+								)
+							})
+							.unwrap_or(snapshot.included)
+					};
+					(*source, root)
+				})
+				.collect();
 			let preferred = self.plan_locked(&state, view, &roots, rotation);
 			let offered: BTreeSet<_> = preferred
 				.channels
@@ -584,7 +676,7 @@ where
 					(usable != *newest).then_some(*source)
 				})
 				.collect();
-			(preferred, queries)
+			(preferred, queries, roots)
 		};
 		if queries.is_empty() {
 			return preferred;
@@ -676,6 +768,22 @@ where
 	where
 		Fut: std::future::Future<Output = Result<Vec<StreamsRoot>, String>>,
 	{
+		let snapshots = newest
+			.iter()
+			.map(|(source, root)| (*source, SourceRoots::included(*root)))
+			.collect();
+		self.assemble_with_roots(records, &snapshots, window).await
+	}
+
+	pub(crate) async fn assemble_with_roots<Fut>(
+		&self,
+		records: &[ConsumptionRecord],
+		snapshots: &BTreeMap<ParaId, SourceRoots>,
+		window: impl Fn(ParaId) -> Fut,
+	) -> Result<LiftsBySource, String>
+	where
+		Fut: std::future::Future<Output = Result<Vec<StreamsRoot>, String>>,
+	{
 		let mut merged: BTreeMap<ParaId, SourceStreams> = BTreeMap::new();
 		for record in records {
 			for (source, streams) in &record.entries {
@@ -695,27 +803,36 @@ where
 						.collect::<Option<Vec<_>>>()
 						.filter(|lifts| build_requires_entry(streams, lifts) == Ok(*root))
 				};
-				let preferred = newest.get(source);
-				let no_lift = || format!("no lift for {source:?} under an included root");
+				let snapshot = snapshots.get(source);
+				let preferred = snapshot.map(|s| &s.included);
+				let pending = snapshot.map_or(&[][..], |s| s.pending.as_slice());
+				let no_lift = || format!("no lift for {source:?} under an eligible root");
 				{
 					let state = self.state.lock();
 					let pool = state.sources.get(source).ok_or_else(no_lift)?;
 					if let Some(lifts) = preferred.and_then(|root| prove(pool, root)) {
 						return Ok((*source, lifts));
 					}
-					if !pool.roots.iter().any(|root| Some(root) != preferred) {
-						return Err(no_lift());
+					if !pool
+						.roots
+						.iter()
+						.any(|root| Some(root) != preferred && !pending.contains(root))
+					{
+						return pending
+							.iter()
+							.find_map(|r| prove(pool, r))
+							.map(|lifts| (*source, lifts))
+							.ok_or_else(no_lift);
 					}
 				}
 
 				let eligible = window(*source).await?;
 				let state = self.state.lock();
 				let pool = state.sources.get(source).ok_or_else(no_lift)?;
-				let lifts = pool
-					.roots
+				let lifts = eligible
 					.iter()
 					.rev()
-					.filter(|root| eligible.contains(root))
+					.chain(pending)
 					.find_map(|root| prove(pool, root))
 					.ok_or_else(no_lift)?;
 				Ok((*source, lifts))
@@ -736,25 +853,34 @@ where
 		)
 	}
 
-	/// Fetch and store the binding of `stream` at `endpoint` under `root`: a proofs-only request
-	/// whose response must start from the endpoint.
+	/// A shorter provider can still cover a prefix selected by the runtime.
 	async fn fetch_binding(
 		&self,
 		source: ParaId,
 		stream: StreamId,
 		endpoint: &MmrFrontier,
 		root: StreamsRoot,
+		stored: Option<&MmrFrontier>,
 	) {
-		let count = endpoint.leaf_count();
-		let Ok(response) = self.fetch_from_frontier(source, stream, root, endpoint, 0).await else {
-			return;
-		};
-		let mut state = self.state.lock();
-		state
+		let (count, binding) =
+			match self.fetch_from_frontier(source, stream, root, endpoint, 0).await {
+				Ok(response) => (endpoint.leaf_count(), response.lift),
+				Err(error) => {
+					let Some(stored) = stored else { return };
+					let Held::EndsWithin(binding) =
+						self.held_against(source, stream, stored, root, &error).await
+					else {
+						return;
+					};
+					(binding.extension.leaf_count, binding)
+				},
+			};
+		self.state
+			.lock()
 			.sources
 			.entry(source)
 			.or_default()
-			.insert_binding(stream, count, root, response.lift);
+			.insert_binding(stream, count, root, binding);
 	}
 }
 
@@ -826,7 +952,7 @@ fn ready_prefix(
 	root: &StreamsRoot,
 	max_payloads: usize,
 	max_bytes: u64,
-) -> Option<(usize, u64)> {
+) -> Option<(MmrFrontier, u64)> {
 	let start = stored.leaf_count();
 	let mut bindings = pool.bindings_above(&stream, start, root).peekable();
 	bindings.peek()?;
@@ -845,8 +971,7 @@ fn ready_prefix(
 		end.try_append(leaf_hash(payload)).ok()?;
 		bytes += len;
 	}
-	let count = (end.leaf_count() - start) as usize;
-	(count > 0 && lifts_to(pool, &stream, &end, root)).then_some((count, bytes))
+	(end.leaf_count() > start && lifts_to(pool, &stream, &end, root)).then_some((end, bytes))
 }
 
 /// The lift of one stream's reads ending at `end` to `root`, from the pool's material. Only a

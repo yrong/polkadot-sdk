@@ -17,9 +17,8 @@
 
 //! The receiver's ties to the own chain and the relay chain.
 //!
-//! - [`run_receiver`]: per relay best block, pass each source's newest included root to
-//!   [`Receiver::on_root`] until it settles, one round per source at a time; note own blocks; prune
-//!   on finality. The loop never waits on the network.
+//! - [`run_receiver`] fetches under each relay best block, tracks imports and prunes at finality. A
+//!   stalled source cannot block another source or the import and finality streams.
 //! - [`provider`]: the collator's [`SpecMsgProvider`].
 //!
 //! Idle without `SpecMsgApi` or `ParachainHost` v17.
@@ -27,7 +26,7 @@
 use crate::{
 	fetch::Transport,
 	receiver::{ChainView, Receiver, SourceWants},
-	relay::{answered_newest_included_provides, relay_has_api},
+	relay::{source_roots, SourceRoots},
 	LOG_TARGET,
 };
 use cumulus_client_collator::service::{SpecMsgInputs, SpecMsgProvider};
@@ -91,16 +90,17 @@ pub(crate) trait Chains: Send + Sync {
 	/// The consumption view at the own chain's best block; `None` without `SpecMsgApi`.
 	fn view(&self) -> Option<ChainView>;
 
-	/// `source`'s newest included root as of relay block `head`. `Ok(None)` is the relay runtime
+	/// `source`'s eligible roots at relay block `head`. `Ok(None)` is the relay runtime
 	/// answering that it has none; `Err` when it did not answer, e.g. the call failed or the
 	/// runtime lacks the API.
-	async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()>;
+	async fn roots(&self, head: PHash, source: ParaId) -> Result<Option<SourceRoots>, ()>;
 
 	async fn recent_provides(&self, at: PHash, source: ParaId) -> Result<Vec<StreamsRoot>, String>;
 }
 
 /// [`Chains`] read from the node's client and relay chain interface.
 struct ClientChains<Block, C> {
+	optimistic: bool,
 	client: Arc<C>,
 	relay: Arc<dyn RelayChainInterface>,
 	_block: PhantomData<fn() -> Block>,
@@ -117,11 +117,8 @@ where
 		chain_view(&*self.client, self.client.info().best_hash)
 	}
 
-	async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()> {
-		if !relay_has_api(&*self.relay, head).await {
-			return Err(());
-		}
-		answered_newest_included_provides(&*self.relay, head, source).await
+	async fn roots(&self, head: PHash, source: ParaId) -> Result<Option<SourceRoots>, ()> {
+		source_roots(&*self.relay, head, source, self.optimistic).await
 	}
 
 	async fn recent_provides(&self, at: PHash, source: ParaId) -> Result<Vec<StreamsRoot>, String> {
@@ -206,7 +203,8 @@ pub async fn run_receiver<Block, C, B, T>(
 		|hash| consumption_record(&*client, hash),
 	);
 	let imports = futures::stream::iter(replay).chain(imports);
-	let chains = ClientChains { client, relay, _block: PhantomData };
+	let chains =
+		ClientChains { client, relay, optimistic: receiver.optimistic, _block: PhantomData };
 	drive(&chains, &receiver, heads, imports, finality).await
 }
 
@@ -275,8 +273,8 @@ pub(crate) async fn drive<H, T, S>(
 		view
 	};
 	let round = |source: ParaId, head: PHash, wants: SourceWants| async move {
-		match chains.root(head, source).await {
-			Ok(Some(root)) => receiver.on_root(source, root, &wants).await,
+		match chains.roots(head, source).await {
+			Ok(Some(roots)) => receiver.on_roots(source, &roots, &wants).await,
 			Ok(None) => receiver.forget(&source),
 			Err(()) => {},
 		}
@@ -313,15 +311,15 @@ pub(crate) async fn drive<H, T, S>(
 	}
 }
 
-async fn included_roots(
+async fn eligible_roots(
 	chains: &impl Chains,
 	at: PHash,
 	sources: impl IntoIterator<Item = ParaId>,
-) -> BTreeMap<ParaId, StreamsRoot> {
+) -> BTreeMap<ParaId, SourceRoots> {
 	futures::future::join_all(
 		sources
 			.into_iter()
-			.map(|source| async move { Some((source, chains.root(at, source).await.ok()??)) }),
+			.map(|source| async move { Some((source, chains.roots(at, source).await.ok()??)) }),
 	)
 	.await
 	.into_iter()
@@ -335,7 +333,7 @@ async fn authoring_data<H: Copy + Eq + StdHash + Debug, T: Transport + ?Sized>(
 	at: PHash,
 	view: &ChainView,
 ) -> MessagingInherentData {
-	let roots = included_roots(chains, at, view.sources.keys().copied()).await;
+	let roots = eligible_roots(chains, at, view.sources.keys().copied()).await;
 	let data = receiver
 		.author_with_window(view, roots, |source| chains.recent_provides(at, source))
 		.await;
@@ -375,7 +373,15 @@ where
 	C::Api: SpecMsgApi<Block>,
 	T: Transport + ?Sized + 'static,
 {
-	Arc::new(Provider { chains: ClientChains { client, relay, _block: PhantomData }, receiver })
+	Arc::new(Provider {
+		chains: ClientChains {
+			client,
+			relay,
+			optimistic: receiver.optimistic,
+			_block: PhantomData,
+		},
+		receiver,
+	})
 }
 
 #[async_trait::async_trait]
@@ -422,9 +428,9 @@ async fn assemble_submission<Block: BlockT, T: Transport + ?Sized>(
 		.collect::<Result<Vec<_>, _>>()?;
 	let sources: std::collections::BTreeSet<_> =
 		records.iter().flat_map(|record| record.entries.keys().copied()).collect();
-	let roots = included_roots(chains, at, sources).await;
+	let roots = eligible_roots(chains, at, sources).await;
 	match receiver
-		.assemble(&records, &roots, |source| chains.recent_provides(at, source))
+		.assemble_with_roots(&records, &roots, |source| chains.recent_provides(at, source))
 		.await
 	{
 		Ok(lifts) => Ok(SpecMsgInputs { records, lifts }),
@@ -582,6 +588,7 @@ mod tests {
 		view: ChainView,
 		view_override: Mutex<Option<ChainView>>,
 		roots: Mutex<BTreeMap<(PHash, ParaId), StreamsRoot>>,
+		pending: Mutex<BTreeMap<(PHash, ParaId), Vec<StreamsRoot>>>,
 		windows: Mutex<BTreeMap<(PHash, ParaId), Vec<StreamsRoot>>>,
 		window_reads: Mutex<Vec<(PHash, ParaId)>>,
 		/// While set, the relay chain gives no answer.
@@ -594,11 +601,14 @@ mod tests {
 			Some(self.view_override.lock().clone().unwrap_or_else(|| self.view.clone()))
 		}
 
-		async fn root(&self, head: PHash, source: ParaId) -> Result<Option<StreamsRoot>, ()> {
+		async fn roots(&self, head: PHash, source: ParaId) -> Result<Option<SourceRoots>, ()> {
 			if self.failing.load(Ordering::SeqCst) {
 				return Err(());
 			}
-			Ok(self.roots.lock().get(&(head, source)).copied())
+			Ok(self.roots.lock().get(&(head, source)).copied().map(|included| SourceRoots {
+				included,
+				pending: self.pending.lock().get(&(head, source)).cloned().unwrap_or_default(),
+			}))
 		}
 
 		async fn recent_provides(
@@ -646,6 +656,7 @@ mod tests {
 				view: ChainView::new(consumed),
 				view_override: Mutex::new(None),
 				roots: Mutex::new(BTreeMap::new()),
+				pending: Mutex::default(),
 				windows: Mutex::default(),
 				window_reads: Mutex::default(),
 				failing: AtomicBool::new(false),
@@ -690,6 +701,18 @@ mod tests {
 		}
 	}
 
+	async fn included_roots(
+		chains: &impl Chains,
+		at: PHash,
+		sources: impl IntoIterator<Item = ParaId>,
+	) -> BTreeMap<ParaId, StreamsRoot> {
+		eligible_roots(chains, at, sources)
+			.await
+			.into_iter()
+			.map(|(id, roots)| (id, roots.included))
+			.collect()
+	}
+
 	fn recovery_record(h: &Harness) -> ConsumptionRecord {
 		let roots = futures::executor::block_on(included_roots(&*h.chains, head(1), [live()]));
 		let data = h.receiver.inherent_data(&h.chains.view, &roots);
@@ -705,6 +728,58 @@ mod tests {
 				live(),
 				vec![(channel(US), Interval { start: MmrFrontier::new().root(), end })],
 			)]),
+		}
+	}
+
+	#[test]
+	fn optimistic_fetch_targets_the_least_speculative_covering_root() {
+		use cumulus_primitives_spec_messaging::build_requires;
+		use futures::executor::block_on;
+		for (budget, consumed, expected) in [(2, 2, 0), (4, 4, 1), (6, 6, 2), (6, 1, 0), (6, 3, 1)]
+		{
+			let mut h = Harness::with_budget(Budget { max_payloads: budget, ..Budget::default() });
+			let roots =
+				[1, 2, 3].map(|i| h.source(live()).author(vec![(channel(US), payloads(i, 2))]));
+			h.chains.pending.lock().insert((head(1), live()), roots[1..].to_vec());
+			h.relay_block(1, &[(live(), roots[0])]);
+			assert_eq!(h.source(live()).unders().first(), Some(&roots[2]));
+
+			let chains = &*h.chains;
+			let view = &chains.view;
+			let id = InChannelId { sender: live(), domain: 0, num: 0 };
+			let data = block_on(authoring_data(chains, &h.receiver, head(1), view));
+			let payloads = &data.channels[&id];
+			assert_eq!(payloads.len(), budget as usize);
+			let end = frontier_at(payloads, consumed);
+			let records = [ConsumptionRecord {
+				entries: BTreeMap::from([(
+					live(),
+					vec![(channel(US), Interval { start: MmrFrontier::new().root(), end })],
+				)]),
+			}];
+			let target = |at| {
+				let eligible = block_on(eligible_roots(chains, at, [live()]));
+				let lifts =
+					block_on(h.receiver.assemble_with_roots(&records, &eligible, |source| {
+						chains.recent_provides(at, source)
+					}))
+					.ok()?;
+				build_requires(&records, &lifts).ok()??.get(live()).copied()
+			};
+			assert_eq!(target(head(1)), Some(roots[expected]));
+
+			// A timeout at the submission parent removes both pending providers.
+			chains.roots.lock().insert((head(2), live()), roots[0]);
+			assert_eq!(target(head(2)), (expected == 0).then_some(roots[0]));
+			let after = block_on(authoring_data(chains, &h.receiver, head(2), view));
+			assert!(after.channels.get(&id).is_none_or(|leaves| leaves.len() <= 2));
+
+			// The same sealed consumption lifts again when its provider is included.
+			chains.roots.lock().insert((head(3), live()), roots[2]);
+			assert_eq!(target(head(3)), Some(roots[2]));
+			chains.failing.store(true, Ordering::SeqCst);
+			assert!(block_on(authoring_data(chains, &h.receiver, head(1), view)).is_empty());
+			assert_eq!(target(head(1)), None);
 		}
 	}
 
@@ -886,7 +961,7 @@ mod tests {
 		chains.windows.lock().insert((head(2), stalled()), vec![y]);
 		let data = offer(&view);
 		assert_eq!(data.channels, BTreeMap::from([(other, vec![vec![42]])]));
-		let roots = block_on(included_roots(chains, head(2), view.sources.keys().copied()));
+		let roots = block_on(eligible_roots(chains, head(2), view.sources.keys().copied()));
 		let failed = block_on(h.receiver.author_with_window(&view, roots, |_| {
 			std::future::ready(Err("window unavailable".into()))
 		}));
