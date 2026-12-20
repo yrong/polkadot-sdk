@@ -67,7 +67,7 @@ impl std::error::Error for Error {}
 
 /// Something that generates, stores and provides access to secret keys.
 pub trait Keystore: Send + Sync {
-	/// Optional in-memory BEEFY signer. Stateful keys cannot use generic seed-based signing.
+	/// Optional BEEFY XMSS signer. Stateful keys cannot use generic seed-based signing.
 	#[cfg(all(feature = "xmss-experimental", feature = "std"))]
 	fn beefy_xmss(&self) -> Option<&xmss::Keys> {
 		None
