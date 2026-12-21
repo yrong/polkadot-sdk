@@ -24,9 +24,11 @@ struct Journal {
 	program: [u64; 4],
 }
 
+pub(crate) const PROOF_BYTES: u32 = 369_224;
+
 /// Check one uncompressed Poseidon1 stream-final proof against the expected checkpoint.
 pub fn verify(expected: &Checkpoint, proof: &[u8]) -> Option<Finalization> {
-	if proof.len() != 369_224 {
+	if proof.len() != PROOF_BYTES as usize {
 		return None;
 	}
 	let words: Vec<u64> = proof.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();

@@ -10,9 +10,37 @@ use snowbridge_pallet_ethereum_client::{
 	LatestFinalizedBlockRoot,
 };
 use snowbridge_zkasper_verifier::{Checkpoint, Finalization, WASM_BINARY};
-use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode};
+use sp_core::traits::{CallContext, CodeExecutor, Externalities, RuntimeCode, WrappedRuntimeCode};
 
 const PROOF: &[u8] = include_bytes!("470063.proof");
+
+#[cfg(feature = "runtime-benchmarks")]
+type Hosts = (sp_io::SubstrateHostFunctions, frame_benchmarking::benchmarking::HostFunctions);
+#[cfg(not(feature = "runtime-benchmarks"))]
+type Hosts = sp_io::SubstrateHostFunctions;
+
+fn call<R: DecodeAll>(
+	executor: &WasmExecutor<Hosts>,
+	ext: &mut dyn Externalities,
+	method: &str,
+	input: impl Encode,
+) -> R {
+	let wasm = WASM_BINARY.expect("build the Wasm verifier to run this test");
+	let runtime = RuntimeCode {
+		code_fetcher: &WrappedRuntimeCode(wasm.into()),
+		heap_pages: None,
+		hash: sp_io::hashing::blake2_256(wasm).to_vec(),
+	};
+	let (result, _) = executor.call(
+		ext,
+		&runtime,
+		method,
+		&input.encode(),
+		CallContext::Onchain { import: true },
+	);
+	let output = result.expect("Wasm call should not trap");
+	R::decode_all(&mut &output[..]).expect("SCALE result; qed")
+}
 
 #[test]
 fn verify_against_stored_checkpoint() {
@@ -36,24 +64,14 @@ fn verify_against_stored_checkpoint() {
 		}
 	});
 
-	let wasm = WASM_BINARY.expect("build the Wasm verifier to run this test");
-	let runtime = RuntimeCode {
-		code_fetcher: &WrappedRuntimeCode(wasm.into()),
-		heap_pages: None,
-		hash: sp_io::hashing::blake2_256(wasm).to_vec(),
-	};
-	let executor = WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
+	let executor = WasmExecutor::<Hosts>::builder().build();
 	let mut verify = |checkpoint: Checkpoint, proof: &[u8]| {
-		let input = (checkpoint, proof).encode();
-		let (result, _) = executor.call(
+		call::<Option<Finalization>>(
+			&executor,
 			&mut ext.ext(),
-			&runtime,
 			"verify_finalization",
-			&input,
-			CallContext::Onchain { import: true },
-		);
-		let bytes = result.expect("Wasm call should not trap");
-		Option::<Finalization>::decode_all(&mut &bytes[..]).expect("SCALE result; qed")
+			(checkpoint, proof),
+		)
 	};
 
 	let finalized = verify(anchor, PROOF).expect("archived proof for this checkpoint; qed");
@@ -78,5 +96,67 @@ fn verify_against_stored_checkpoint() {
 		bad[offset] ^= 1;
 		assert!(verify(anchor, &bad).is_none());
 	}
+	#[cfg(feature = "runtime-benchmarks")]
+	{
+		use frame_support::storage::{storage_prefix, unhashed};
+		let expected_key = storage_prefix(b"Stream", b"Expected");
+		let finalized_key = storage_prefix(b"Stream", b"Finalized");
+		let submit = |ext: &mut dyn Externalities, proof: &[u8]| {
+			call::<bool>(&executor, ext, "submit_proof", proof)
+		};
+		assert!(!submit(&mut ext.ext(), PROOF));
+		ext.execute_with(|| unhashed::put(&expected_key, &anchor));
+		let mut corrupt = PROOF.to_vec();
+		corrupt[PROOF.len() / 2] ^= 1;
+		assert!(!submit(&mut ext.ext(), &corrupt));
+		ext.execute_with(|| {
+			assert_eq!(unhashed::get(&expected_key), Some(anchor));
+			assert!(!unhashed::exists(&finalized_key));
+		});
+		assert!(submit(&mut ext.ext(), PROOF));
+		assert!(!submit(&mut ext.ext(), PROOF));
+		ext.execute_with(|| {
+			assert_eq!(unhashed::get(&expected_key), Some(finalized.justified));
+			assert_eq!(
+				unhashed::get(&finalized_key),
+				Some((anchor.epoch, anchor.root, header.state_root.0))
+			);
+		});
+	}
 	ext.execute_with(|| assert_eq!(EthereumBeaconClient::latest_finalized_block_root(), root));
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+#[test]
+fn benchmark_submission() {
+	use frame_benchmarking::{Analysis, BenchmarkResult, BenchmarkSelector};
+	use sc_client_db::BenchmarkingState;
+	use sp_runtime::traits::BlakeTwo256;
+
+	let executor = WasmExecutor::<Hosts>::builder().build();
+	let run = |track: bool, verify: bool, repeats: u32| {
+		let state = BenchmarkingState::<BlakeTwo256>::new(Default::default(), None, true, track)
+			.expect("in-memory benchmark state; qed");
+		let mut overlay = Default::default();
+		let mut ext = sp_state_machine::Ext::new(&mut overlay, &state, None, Default::default());
+		let results: Vec<BenchmarkResult> =
+			call(&executor, &mut ext, "benchmark_submission", (verify, repeats));
+		assert_eq!(results.len(), repeats as usize);
+		results
+	};
+
+	run(false, true, 1);
+	let measured = run(true, false, 1);
+	let db = &measured[0];
+	assert!(db.proof_size > 0);
+	assert_eq!((db.reads, db.writes), (1, 2));
+	let results = run(false, false, 31);
+	let analysis = Analysis::median_slopes(&results, BenchmarkSelector::ExtrinsicTime)
+		.expect("fixed-size proof benchmark; qed");
+	let mut times: Vec<_> = results.iter().map(|r| r.extrinsic_time).collect();
+	times.sort_unstable();
+	println!(
+		"submit reads={} writes={} storage_proof_bytes={} median_ref_time_ps={} p95_ns={}",
+		db.reads, db.writes, db.proof_size, analysis.base, times[29]
+	);
 }

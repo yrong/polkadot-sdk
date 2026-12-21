@@ -22,6 +22,30 @@ A successful proof finalizes that checkpoint and returns its boundary state root
 justifies the next checkpoint. Pass that checkpoint and its accumulator to the next verification.
 For example, proof 470063 finalizes epoch 470062. Epoch 470063 still needs a second proof.
 
+## FRAME submission benchmark
+
+Run the isolated Wasm pallet with the same mainnet proof.
+
+```sh
+cargo test --locked --release -p snowbridge-zkasper-verifier \
+  --features runtime-benchmarks --test mainnet -- --nocapture --test-threads=1
+```
+
+The benchmark pallet reads its expected checkpoint, verifies the proof, then stores the
+finalized checkpoint and the next expected checkpoint separately. The test checks that a
+missing anchor, a corrupt proof and a replay fail. The Ethereum client keeps its original
+checkpoint throughout.
+
+FRAME measures call decoding and dispatch with a signed origin. One run checks the result,
+a separate run tracks storage, and 31 timed runs measure the same call with fresh state.
+The output reports median reference time, p95 latency and the storage proof size. Account
+for the proof payload separately when estimating block space.
+
+This isolated pallet uses a placeholder weight and runs only in the benchmark module.
+The results exclude transaction signature checks, fees, message ancestry and the cost of
+importing a header into the Ethereum client. Production weights require the complete call
+benchmarked against the target runtime.
+
 ## Trust assumptions
 
 The [setup key](https://github.com/zkasperlabs/zkasper/blob/996816e2723dc8e0c6cd8441ea38497ce1be5b49/crates/common/src/recursion.rs#L81-L115)

@@ -13,6 +13,8 @@ use codec::{Decode, Encode};
 #[cfg(feature = "std")]
 include!(concat!(env!("OUT_DIR"), "/wasm_binary.rs"));
 
+#[cfg(all(target_arch = "wasm32", feature = "wasm-api", feature = "runtime-benchmarks"))]
+mod submission;
 #[cfg(target_arch = "wasm32")]
 mod verifier;
 #[cfg(target_arch = "wasm32")]
@@ -20,6 +22,7 @@ pub use verifier::verify;
 
 /// The checkpoint and validator accumulator the next proof must finalize against.
 #[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime-benchmarks", derive(codec::MaxEncodedLen, scale_info::TypeInfo))]
 pub struct Checkpoint {
 	pub epoch: u64,
 	pub root: [u8; 32],
