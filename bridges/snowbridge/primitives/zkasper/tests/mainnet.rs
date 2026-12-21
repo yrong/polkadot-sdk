@@ -124,11 +124,11 @@ fn verify_against_stored_checkpoint() {
 	assert!(verify(Checkpoint { root: [0; 32], ..anchor }, PROOF).is_none());
 	assert!(verify(Checkpoint { accumulator: [0; 32], ..anchor }, PROOF).is_none());
 	assert!(verify(anchor, &PROOF[..PROOF.len() - 1]).is_none());
-	// Cover the guest identity, finalized root, recursive identity, padding, STARK and setup.
-	for offset in [24, 200, 408, 472, PROOF.len() / 2, PROOF.len() - 1] {
+	// The next accumulator, boundary state root and justified root rely on the STARK for binding.
+	for offset in [24, 120, 200, 264, 344, 408, 472, PROOF.len() / 2, PROOF.len() - 1] {
 		let mut bad = PROOF.to_vec();
 		bad[offset] ^= 1;
-		assert!(verify(anchor, &bad).is_none());
+		assert!(verify(anchor, &bad).is_none(), "accepted change at offset {offset}");
 	}
 	#[cfg(feature = "runtime-benchmarks")]
 	{

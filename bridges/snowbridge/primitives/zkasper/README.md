@@ -22,6 +22,11 @@ A successful proof finalizes that checkpoint and returns its boundary state root
 justifies the next checkpoint. Pass that checkpoint and its accumulator to the next verification.
 For example, proof 470063 finalizes epoch 470062. Epoch 470063 still needs a second proof.
 
+The PoC requires consecutive epochs. A relayer can backfill delayed proofs. If Ethereum
+finalizes an epoch [by the two-epoch rule](https://github.com/zkasperlabs/zkasper/blob/6fe405aa535bb379614265e95c60943d9ccbf2ab/docs/finality/assumptions.md#the-ffg-source-is-constrained-so-finalized-epochs-may-have-gaps),
+the required proof never exists and updates stall. Production needs a way to authenticate
+the intervening validator changes before advancing past the gap.
+
 ## FRAME submission benchmark
 
 Run the isolated Wasm pallet with the same mainnet proof.
