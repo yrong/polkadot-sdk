@@ -13184,7 +13184,6 @@ dependencies = [
  "sp-consensus-beefy",
  "sp-core 28.0.0",
  "sp-io 30.0.0",
- "sp-keystore 0.34.0",
  "sp-runtime 31.0.1",
  "sp-session",
  "sp-staking",
@@ -25661,7 +25660,6 @@ name = "sp-consensus-beefy"
 version = "13.0.0"
 dependencies = [
  "array-bytes 6.2.2",
- "environmental",
  "lean_xmss",
  "parity-scale-codec",
  "scale-info",
@@ -26173,18 +26171,12 @@ dependencies = [
 name = "sp-keystore"
 version = "0.34.0"
 dependencies = [
- "aes-gcm",
- "array-bytes 6.2.2",
  "lean_xmss",
  "parity-scale-codec",
  "parking_lot 0.12.5",
- "pbkdf2",
  "rand 0.8.8",
- "sha2 0.10.9",
  "sp-core 28.0.0",
  "sp-externalities 0.25.0",
- "tempfile",
- "zeroize",
 ]
 
 [[package]]
@@ -27773,7 +27765,6 @@ dependencies = [
  "sp-consensus 0.32.0",
  "sp-consensus-aura",
  "sp-consensus-babe",
- "sp-consensus-beefy",
  "sp-consensus-grandpa",
  "sp-core 28.0.0",
  "sp-crypto-hashing 0.1.0",

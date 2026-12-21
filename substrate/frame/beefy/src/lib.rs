@@ -25,8 +25,6 @@ mod equivocation;
 mod mock;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "xmss-experimental"))]
-mod xmss_tests;
 
 use alloc::{boxed::Box, vec::Vec};
 use codec::{Encode, MaxEncodedLen};

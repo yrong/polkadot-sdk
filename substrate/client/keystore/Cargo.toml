@@ -45,4 +45,4 @@ bandersnatch-experimental = [
 	"sp-core/bandersnatch-experimental",
 	"sp-keystore/bandersnatch-experimental",
 ]
-xmss-experimental = ["sp-keystore/xmss-local"]
+xmss-experimental = ["sp-keystore/xmss-experimental"]

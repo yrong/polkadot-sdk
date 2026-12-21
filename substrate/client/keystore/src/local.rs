@@ -59,14 +59,11 @@ impl LocalKeystore {
 	/// uris. However, without having the correct password the secret uri will not generate the
 	/// correct private key. See [`SecretUri`](sp_core::crypto::SecretUri) for more information.
 	pub fn open<T: Into<PathBuf>>(path: T, password: Option<SecretString>) -> Result<Self> {
-		let path = path.into();
-		let inner = KeystoreInner::open(path.clone(), password)?;
-		#[cfg(feature = "xmss-experimental")]
-		let keys = sp_keystore::xmss::Keys::open(path, inner.password.clone())?;
+		let inner = KeystoreInner::open(path, password)?;
 		Ok(Self(
 			RwLock::new(inner),
 			#[cfg(feature = "xmss-experimental")]
-			keys,
+			Default::default(),
 		))
 	}
 
@@ -176,7 +173,8 @@ impl LocalKeystore {
 impl Keystore for LocalKeystore {
 	#[cfg(feature = "xmss-experimental")]
 	fn beefy_xmss(&self) -> Option<&sp_keystore::xmss::Keys> {
-		Some(&self.1)
+		// A filesystem store must not offer keys that disappear on restart.
+		self.0.read().path.is_none().then_some(&self.1)
 	}
 
 	/// Insert a new secret key.
@@ -722,6 +720,19 @@ mod tests {
 		assert_eq!(store.public_keys::<ed25519::AppPublic>().unwrap()[0], key.public());
 	}
 
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn xmss_is_only_available_in_memory() {
+		let dir = TempDir::new().expect("temporary directory; qed");
+		let disk = LocalKeystore::open(dir.path(), None).expect("empty keystore; qed");
+		assert!(disk.beefy_xmss().is_none());
+
+		let store = LocalKeystore::in_memory();
+		let keys = store.beefy_xmss().expect("in-memory XMSS store; qed");
+		let public = keys.generate(3, 100..=101).expect("valid voting range; qed");
+		assert!(store.has_keys(&[(public.to_vec(), sp_core::crypto::key_types::BEEFY)]));
+	}
+
 	#[test]
 	fn has_keys_works() {
 		let temp_dir = TempDir::new().unwrap();
@@ -946,108 +957,5 @@ mod tests {
 		let combined_key = ecdsa_bls381::Public::from_raw(combined_key_raw);
 
 		assert_eq!(combined_key, ecdsa_bls381_key);
-	}
-}
-
-#[cfg(all(test, feature = "xmss-experimental", unix))]
-mod xmss_tests {
-	use super::*;
-	use sp_core::crypto::key_types::BEEFY;
-	use std::{sync::Barrier, thread};
-	use tempfile::TempDir;
-
-	#[test]
-	fn reopens_with_the_same_key_and_leaf_restrictions() {
-		let dir = TempDir::new().unwrap();
-		let open = || {
-			LocalKeystore::open(dir.path(), Some(String::from("test passphrase").into())).unwrap()
-		};
-		let store = open();
-		let keys = store.beefy_xmss().unwrap();
-		let public = keys.generate(7, 100..=102).unwrap();
-		let ownership = keys.prove_ownership(&public, &[1; 40]).unwrap();
-		let vote = keys.sign(&public, 7, 101, &[2; 40]).unwrap().unwrap();
-		drop(store);
-
-		let wrong_password = LocalKeystore::open(dir.path(), None).unwrap();
-		let keys = wrong_password.beefy_xmss().unwrap();
-		assert!(keys.contains(&public));
-		assert!(keys.sign(&public, 7, 101, &[2; 40]).is_err());
-		let store = open();
-		assert!(store.has_keys(&[(public.to_vec(), BEEFY)]));
-		assert_eq!(store.keys(BEEFY).unwrap(), vec![public.to_vec()]);
-		let keys = store.beefy_xmss().unwrap();
-		assert_eq!(keys.prove_ownership(&public, &[1; 40]), Some(ownership));
-		assert!(keys.prove_ownership(&public, &[2; 40]).is_none());
-		assert_eq!(keys.sign(&public, 7, 101, &[2; 40]).unwrap(), Some(vote));
-		assert!(keys.sign(&public, 7, 101, &[3; 40]).is_err());
-		assert!(keys.sign(&public, 7, 100, &[2; 40]).is_err());
-		assert!(keys.sign(&public, 8, 102, &[3; 40]).is_err());
-		assert!(keys.sign(&public, 7, 103, &[3; 40]).is_err());
-		assert!(keys.sign(&public, 7, 102, &[3; 40]).unwrap().is_some());
-	}
-
-	#[test]
-	fn independent_handles_cannot_sign_conflicting_votes() {
-		let dir = TempDir::new().unwrap();
-		let one = LocalKeystore::open(dir.path(), None).unwrap();
-		let public = one.beefy_xmss().unwrap().generate(7, 100..=102).unwrap();
-		let two = LocalKeystore::open(dir.path(), None).unwrap();
-		let start = Barrier::new(2);
-		let sign = |store: &LocalKeystore, value| {
-			start.wait();
-			store.beefy_xmss().unwrap().sign(&public, 7, 100, &[value; 40])
-		};
-		let (first, second) = thread::scope(|scope| {
-			let other = scope.spawn(|| sign(&one, 1));
-			let second = sign(&two, 2);
-			(other.join().unwrap(), second)
-		});
-		assert!(matches!((first, second), (Ok(Some(_)), Err(_)) | (Err(_), Ok(Some(_)))));
-	}
-
-	#[test]
-	fn failed_reservation_write_returns_no_signature() {
-		use std::os::unix::fs::PermissionsExt;
-		let dir = TempDir::new().unwrap();
-		let store = LocalKeystore::open(dir.path(), None).unwrap();
-		let keys = store.beefy_xmss().unwrap();
-		let public = keys.generate(7, 100..=102).unwrap();
-		let perms = fs::metadata(dir.path()).unwrap().permissions();
-		fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-		// Privileged test runners can write even without the directory write bit.
-		if tempfile::NamedTempFile::new_in(dir.path()).is_err() {
-			assert!(keys.sign(&public, 7, 100, &[1; 40]).is_err());
-			assert!(keys.prove_ownership(&public, &[1; 40]).is_none());
-		}
-		fs::set_permissions(dir.path(), perms).unwrap();
-		assert!(keys.sign(&public, 7, 100, &[2; 40]).unwrap().is_some());
-		assert!(keys.prove_ownership(&public, &[2; 40]).is_some());
-	}
-
-	#[test]
-	fn missing_or_corrupt_record_disables_signing() {
-		use std::os::unix::fs::PermissionsExt;
-		let dir = TempDir::new().unwrap();
-		let store = LocalKeystore::open(dir.path(), None).unwrap();
-		let keys = store.beefy_xmss().unwrap();
-		let public = keys.generate(7, 100..=102).unwrap();
-		let path = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
-		assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-		let mut bytes = fs::read(&path).unwrap();
-		bytes[0] ^= 1;
-		fs::write(&path, &bytes).unwrap();
-		assert!(keys.sign(&public, 7, 100, &[1; 40]).is_err());
-		assert!(keys.prove_ownership(&public, &[1; 40]).is_none());
-		let reopened = LocalKeystore::open(dir.path(), None).unwrap();
-		let lazy = reopened.beefy_xmss().unwrap();
-		assert!(lazy.prove_ownership(&public, &[1; 40]).is_none());
-		bytes[0] ^= 1;
-		fs::write(&path, bytes).unwrap();
-		assert!(lazy.prove_ownership(&public, &[1; 40]).is_some());
-		fs::remove_file(path).unwrap();
-		assert!(keys.sign(&public, 7, 101, &[2; 40]).is_err());
-		let reopened = LocalKeystore::open(dir.path(), None).unwrap();
-		assert!(!reopened.has_keys(&[(public.to_vec(), BEEFY)]));
 	}
 }

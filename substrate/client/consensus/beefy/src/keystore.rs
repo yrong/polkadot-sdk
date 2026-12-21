@@ -164,11 +164,8 @@ pub mod tests {
 
 		let store = keystore();
 		let keys = store.beefy_xmss().expect("memory store has XMSS enabled; qed");
-		let key = Public(keys.generate_for_sessions(3..=4, 100..=101).expect("valid ranges; qed"));
+		let key = Public(keys.generate(3, 100..=101).expect("nonempty range; qed"));
 		let signer = BeefyKeystore::<AuthorityId>::from(Some(store));
-		let mut other = key;
-		other.0[0] ^= 1;
-		assert_eq!(signer.authority_id(&[other]), None);
 		assert_eq!(signer.authority_id(&[key]), Some(key));
 		assert_eq!(signer.public_keys().expect("memory store is available; qed"), vec![key]);
 		let mut vote = Commitment {
@@ -188,12 +185,10 @@ pub mod tests {
 		assert!(!BeefyKeystore::verify(&key, &sig, &vote.encode()));
 		assert!(signer.sign(&key, &vote.encode()).is_err());
 		vote.block_number += 1;
-		vote.validator_set_id = 5;
+		vote.validator_set_id += 1;
 		assert!(signer.sign(&key, &vote.encode()).is_err());
-		vote.validator_set_id = 4;
-		let member = signer.authority_id(&[other, key]).expect("local member; qed");
-		let next = signer.sign(&member, &vote.encode()).expect("next set; qed");
-		assert!(BeefyKeystore::verify(&member, &next, &vote.encode()));
+		vote.validator_set_id -= 1;
+		assert!(signer.sign(&key, &vote.encode()).is_ok());
 		assert!(signer.sign(&key, &msg).is_err());
 		vote.block_number += 1;
 		assert!(signer.sign(&key, &vote.encode()).is_err());

@@ -806,15 +806,6 @@ impl Default for UseDalekExt {
 	}
 }
 
-/// Domain-separated BEEFY session key ownership challenge.
-#[cfg(feature = "xmss-experimental")]
-pub fn beefy_xmss_ownership_message(owner: &[u8]) -> [u8; 40] {
-	let mut message = [0; 40];
-	message[..32].copy_from_slice(&sp_crypto_hashing::keccak_256(owner));
-	message[32..].copy_from_slice(b"BEEFYPOP");
-	message
-}
-
 /// Interfaces for working with crypto related types from within the runtime.
 #[runtime_interface]
 pub trait Crypto {
@@ -1062,37 +1053,6 @@ pub trait Crypto {
 		self.extension::<KeystoreExt>()
 			.expect("No `keystore` associated for the current context!")
 			.ecdsa_public_keys(id)
-	}
-
-	/// Provision a fresh BEEFY key for the runtime's inclusive set and block ranges.
-	#[cfg(feature = "xmss-experimental")]
-	fn beefy_xmss_generate(
-		&mut self,
-		first_set: u64,
-		last_set: u64,
-		first_block: u32,
-		last_block: u32,
-	) -> AllocateAndReturnByCodec<Option<[u8; 40]>> {
-		self.extension::<KeystoreExt>()?
-			.beefy_xmss()?
-			.generate_for_sessions(first_set..=last_set, first_block..=last_block)
-			.ok()
-	}
-
-	/// Sign a session key ownership challenge with the dedicated ownership leaf.
-	#[cfg(feature = "xmss-experimental")]
-	fn beefy_xmss_prove_ownership(
-		&mut self,
-		public: PassPointerAndRead<&[u8; 40], 40>,
-		owner: PassFatPointerAndRead<&[u8]>,
-	) -> AllocateAndReturnByCodec<Option<Vec<u8>>> {
-		if owner.is_empty() {
-			return None;
-		}
-		self.extension::<KeystoreExt>()?
-			.beefy_xmss()?
-			.prove_ownership(public, &beefy_xmss_ownership_message(owner))
-			.map(Vec::from)
 	}
 
 	/// Generate an `ecdsa` key for the given key type using an optional `seed` and

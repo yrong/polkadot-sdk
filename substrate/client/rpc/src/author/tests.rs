@@ -235,52 +235,6 @@ async fn author_should_insert_key() {
 	assert!(pubkeys.contains(&keypair.public().to_raw_vec()));
 }
 
-#[cfg(feature = "xmss-experimental")]
-#[tokio::test]
-async fn rotate_xmss_keys_with_owner() {
-	use sp_runtime::traits::OpaqueKeys;
-
-	let dir = tempfile::tempdir().expect("temporary keystore; qed");
-	let open = || sc_keystore::LocalKeystore::open(dir.path(), None).expect("local keystore; qed");
-	let setup = TestSetup::default();
-	let mut api = Author {
-		client: setup.client,
-		pool: setup.pool,
-		keystore: Arc::new(open()),
-		executor: test_executor(),
-	}
-	.into_rpc();
-	api.extensions_mut().insert(DenyUnsafe::No);
-
-	assert!(api.call::<_, Bytes>("author_rotateKeys", EmptyParams::new()).await.is_err());
-	assert!(open().beefy_xmss().expect("XMSS enabled; qed").public_keys().is_empty());
-	let owner = Sr25519Keyring::Alice.public().encode();
-	let result: GeneratedSessionKeys = api
-		.call("author_rotateKeysWithOwner", [Bytes::from(owner.clone())])
-		.await
-		.expect("session keys generated; qed");
-	let keys = SessionKeys::decode(&mut &result.keys[..]).expect("session keys; qed");
-	let proof = result.proof.expect("v2 session API returns a proof; qed");
-	assert!(keys.ownership_proof_is_valid(&owner, &proof));
-	assert!(!keys.ownership_proof_is_valid(&Sr25519Keyring::Bob.public().encode(), &proof));
-	assert!(api
-		.call::<_, bool>("author_hasSessionKeys", [result.keys])
-		.await
-		.expect("known keys; qed"));
-	drop(api);
-
-	let store = open();
-	let xmss = store.beefy_xmss().expect("XMSS enabled; qed");
-	let key = &keys.beefy.0;
-	assert!(xmss.contains(key));
-	assert!(xmss.prove_ownership(key, &[0; 40]).is_none());
-	assert!(xmss.sign(key, 7, 1, &[1; 40]).is_err());
-	assert!(xmss.sign(key, 8, 1, &[1; 40]).expect("first set; qed").is_some());
-	assert!(xmss.sign(key, 9, 3, &[2; 40]).expect("last set; qed").is_some());
-	assert!(xmss.sign(key, 9, 4, &[3; 40]).is_err());
-}
-
-#[cfg(not(feature = "xmss-experimental"))]
 #[tokio::test]
 async fn author_should_rotate_keys() {
 	let setup = TestSetup::default();
@@ -299,15 +253,19 @@ async fn author_should_rotate_keys() {
 async fn author_has_session_keys() {
 	let api = TestSetup::into_rpc();
 
-	let rotate = async |api: &RpcModule<_>| {
-		let owner = Bytes::from(Sr25519Keyring::Alice.public().encode());
-		api.call::<_, GeneratedSessionKeys>("author_rotateKeysWithOwner", [owner])
+	// Add a valid session key
+	let pubkeys: Bytes = api
+		.call("author_rotateKeys", EmptyParams::new())
+		.await
+		.expect("Rotates the keys");
+
+	// Add a session key in a different keystore
+	let non_existent_pubkeys: Bytes = {
+		let api2 = TestSetup::into_rpc();
+		api2.call("author_rotateKeys", EmptyParams::new())
 			.await
 			.expect("Rotates the keys")
-			.keys
 	};
-	let pubkeys = rotate(&api).await;
-	let non_existent_pubkeys = rotate(&TestSetup::into_rpc()).await;
 
 	// Then…
 	let existing = api.call::<_, bool>("author_hasSessionKeys", vec![pubkeys]).await.unwrap();

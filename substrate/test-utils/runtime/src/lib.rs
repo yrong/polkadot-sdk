@@ -482,22 +482,11 @@ fn code_using_trie() -> u64 {
 /// The test owner to test proof of possession generation and verification for the session keys
 pub const TEST_OWNER: &[u8; 5] = b"owner";
 
-#[cfg(not(feature = "xmss-experimental"))]
 impl_opaque_keys! {
 	pub struct SessionKeys {
 		pub ed25519: ed25519::AppPublic,
 		pub sr25519: sr25519::AppPublic,
 		pub ecdsa: ecdsa::AppPublic,
-	}
-}
-
-#[cfg(feature = "xmss-experimental")]
-impl_opaque_keys! {
-	pub struct SessionKeys {
-		pub ed25519: ed25519::AppPublic,
-		pub sr25519: sr25519::AppPublic,
-		pub ecdsa: ecdsa::AppPublic,
-		pub beefy: sp_consensus_beefy::xmss_crypto::Public,
 	}
 }
 
@@ -752,16 +741,7 @@ impl_runtime_apis! {
 	}
 
 	impl sp_session::SessionKeys<Block> for Runtime {
-		fn generate_session_keys(owner: Vec<u8>, _seed: Option<Vec<u8>>) -> sp_session::OpaqueGeneratedSessionKeys {
-			#[cfg(feature = "xmss-experimental")]
-			{
-				use sp_consensus_beefy::xmss_crypto::VotingWindow;
-				let block = System::block_number().try_into().expect("test window uses u32 heights");
-				// This test runtime has no BEEFY pallet. Use a distinct set ID to test the bounds.
-				let window = VotingWindow { sets: 2, blocks: 3 };
-				window.using(7, block, &owner, |owner| SessionKeys::generate(owner, _seed).into())
-			}
-			#[cfg(not(feature = "xmss-experimental"))]
+		fn generate_session_keys(owner: Vec<u8>, _: Option<Vec<u8>>) -> sp_session::OpaqueGeneratedSessionKeys {
 			SessionKeys::generate(&owner, None).into()
 		}
 

@@ -16,32 +16,22 @@ workspace = true
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
-aes-gcm = { optional = true, workspace = true }
-array-bytes = { optional = true, workspace = true, default-features = true }
 codec = { features = ["derive"], workspace = true }
 lean_xmss = { optional = true, workspace = true }
 parking_lot = { optional = true, workspace = true }
-pbkdf2 = { features = ["hmac"], optional = true, workspace = true }
 rand = { optional = true, workspace = true }
-sha2 = { optional = true, workspace = true }
 sp-core = { workspace = true }
 sp-externalities = { workspace = true }
-tempfile = { optional = true, workspace = true }
-zeroize = { optional = true, workspace = true }
 
 [features]
 default = ["std"]
 std = [
-	"aes-gcm?/std",
 	"codec/std",
 	"dep:parking_lot",
 	"lean_xmss?/std",
-	"pbkdf2?/std",
 	"rand?/std",
-	"sha2?/std",
 	"sp-core/std",
 	"sp-externalities/std",
-	"zeroize?/std",
 ]
 
 # This feature adds BLS crypto primitives.
@@ -54,13 +44,3 @@ bls-experimental = ["sp-core/bls-experimental"]
 # be subject to significant changes.
 bandersnatch-experimental = ["sp-core/bandersnatch-experimental"]
 xmss-experimental = ["dep:lean_xmss", "dep:rand"]
-xmss-local = [
-	"dep:aes-gcm",
-	"dep:array-bytes",
-	"dep:pbkdf2",
-	"dep:sha2",
-	"dep:tempfile",
-	"dep:zeroize",
-	"std",
-	"xmss-experimental",
-]

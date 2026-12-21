@@ -1,0 +1,16 @@
+title: Experimental leanXMSS signing for BEEFY
+doc:
+  - audience: Node Dev
+    description: |
+      Enable `xmss-experimental` to sign and verify BEEFY commitments with a single MMR root.
+      Provision a fresh in-memory key for each validator set and voting range. Keys are lost
+      on restart. The prototype does not support session key rotation or production use.
+crates:
+  - name: sp-consensus-beefy
+    bump: minor
+  - name: sc-consensus-beefy
+    bump: minor
+  - name: sp-keystore
+    bump: minor
+  - name: sc-keystore
+    bump: minor

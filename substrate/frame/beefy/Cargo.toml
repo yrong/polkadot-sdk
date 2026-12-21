@@ -34,7 +34,6 @@ pallet-staking-reward-curve = { workspace = true, default-features = true }
 pallet-timestamp = { workspace = true, default-features = true }
 sp-core = { workspace = true, default-features = true }
 sp-io = { workspace = true, default-features = true }
-sp-keystore = { workspace = true, default-features = true }
 sp-staking = { workspace = true, default-features = true }
 sp-state-machine = { workspace = true }
 sp-tracing = { workspace = true, default-features = true }
@@ -75,4 +74,3 @@ try-runtime = [
 	"pallet-timestamp/try-runtime",
 	"sp-runtime/try-runtime",
 ]
-xmss-experimental = ["sp-consensus-beefy/xmss-experimental"]

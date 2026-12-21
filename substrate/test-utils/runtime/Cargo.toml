@@ -33,7 +33,6 @@ sp-application-crypto = { features = ["serde"], workspace = true }
 sp-block-builder = { workspace = true }
 sp-consensus-aura = { features = ["serde"], workspace = true }
 sp-consensus-babe = { features = ["serde"], workspace = true }
-sp-consensus-beefy = { optional = true, features = ["serde", "xmss-experimental"], workspace = true }
 sp-consensus-grandpa = { features = ["serde"], workspace = true }
 sp-core = { features = ["serde"], workspace = true }
 sp-crypto-hashing = { workspace = true }
@@ -100,7 +99,6 @@ std = [
 	"sp-block-builder/std",
 	"sp-consensus-aura/std",
 	"sp-consensus-babe/std",
-	"sp-consensus-beefy?/std",
 	"sp-consensus-grandpa/std",
 	"sp-core/std",
 	"sp-crypto-hashing/std",
@@ -131,4 +129,3 @@ disable-logging = ["sp-api/disable-logging"]
 # It should not be used in production since the implementation and interface may still
 # be subject to significant changes.
 bls-experimental = ["sp-application-crypto/bls-experimental"]
-xmss-experimental = ["dep:sp-consensus-beefy"]
