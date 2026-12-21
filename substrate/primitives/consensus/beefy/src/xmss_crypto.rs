@@ -13,6 +13,44 @@ use sp_application_crypto::KeyTypeId;
 #[cfg(feature = "std")]
 use sp_keystore::{Error, KeystorePtr};
 
+/// Governance boundaries shared by session admission and proof verification.
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	MaxEncodedLen,
+	TypeInfo,
+)]
+pub struct Schedule {
+	/// First signing set eligible for dual signing.
+	pub earliest_activation: u64,
+	/// First signing set that requires XMSS alone.
+	pub sunset: u64,
+}
+
+/// The schedule and actual activation boundary from the same block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub struct MigrationState {
+	/// The schedule authorized by governance.
+	pub schedule: Schedule,
+	/// First signing set with complete pairs, if activation succeeded.
+	pub first_xmss_set: Option<u64>,
+}
+
+sp_api::decl_runtime_apis! {
+	/// Experimental BEEFY signing policy.
+	pub trait XmssApi {
+		/// Query at the vote's target block or a descendant. Earlier state may predate a
+		/// schedule change. Returns None until governance installs a schedule.
+		fn xmss_migration_state() -> Option<MigrationState>;
+	}
+}
+
 /// The root and public parameter of a leanXMSS key.
 #[derive(
 	Clone,
@@ -125,6 +163,15 @@ fn signing_input(mut encoded: &[u8]) -> Option<(u64, u32, Message)> {
 	Some((commitment.validator_set_id, commitment.block_number, message))
 }
 
+impl Public {
+	/// Verify a domain-separated message at its protocol-assigned leaf.
+	pub fn verify_at(&self, leaf: u32, message: &Message, signature: &Signature) -> bool {
+		let sig = LeanXmssSignature::from_bytes(&signature.0);
+		sig.leaf_index() == leaf &&
+			lean_xmss::verify(&LeanXmssPublicKey::from_bytes(&self.0), message, &sig)
+	}
+}
+
 impl BeefyAuthorityId for Public {
 	#[cfg(feature = "std")]
 	fn get_all_public_keys_from_store(store: KeystorePtr) -> Vec<impl AsRef<[u8]>> {
@@ -147,9 +194,7 @@ impl BeefyAuthorityId for Public {
 
 	fn verify(&self, signature: &Signature, msg: &[u8]) -> bool {
 		let Some((_, height, message)) = signing_input(msg) else { return false };
-		let sig = LeanXmssSignature::from_bytes(&signature.0);
-		sig.leaf_index() == height &&
-			lean_xmss::verify(&LeanXmssPublicKey::from_bytes(&self.0), &message, &sig)
+		self.verify_at(height, &message, signature)
 	}
 }
 
