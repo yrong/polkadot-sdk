@@ -3,14 +3,19 @@
 use codec::{DecodeAll, Encode};
 use hex_literal::hex;
 use sc_executor::WasmExecutor;
-use snowbridge_beacon_primitives::BeaconHeader;
+use snowbridge_beacon_primitives::{
+	merkle_proof::{generalized_index_length, subtree_index},
+	verify_merkle_branch, BeaconHeader,
+};
 use snowbridge_pallet_ethereum_client::{
-	config::SLOTS_PER_EPOCH,
-	mock::{new_tester, EthereumBeaconClient, Test},
-	LatestFinalizedBlockRoot,
+	config::{electra::BLOCK_ROOTS_INDEX, SLOTS_PER_EPOCH},
+	mock::{new_tester, EthereumBeaconClient},
 };
 use snowbridge_zkasper_verifier::{Checkpoint, Finalization, WASM_BINARY};
-use sp_core::traits::{CallContext, CodeExecutor, Externalities, RuntimeCode, WrappedRuntimeCode};
+use sp_core::{
+	traits::{CallContext, CodeExecutor, Externalities, RuntimeCode, WrappedRuntimeCode},
+	H256,
+};
 
 const PROOF: &[u8] = include_bytes!("470063.proof");
 
@@ -53,13 +58,57 @@ fn verify_against_stored_checkpoint() {
 		state_root: hex!("450095b739aca79af13cad624b3bacf3ab8fedfb1f99c348c3ef9a2b16cdb51e").into(),
 		body_root: hex!("e7378a109251f7b688efb12bfc90d69ebaafaf7059e817de615a2d5d969f1d2a").into(),
 	};
+	// Fulu retains the Electra layout. Use its validators and block roots indices for this fixture.
+	const VALIDATORS_INDEX: usize = 75;
+	let validators_root =
+		H256(hex!("892712ec98596cbd6bf84d2304414ee306290eb848734791517092adab20297e"));
+	let validators_branch = [
+		hex!("c6341f0000000000000000000000000000000000000000000000000000000000").into(),
+		hex!("13547644b2429519bbf0bbfdf57f72b1810fc98c1e9f3da0289ea72ea342ea54").into(),
+		hex!("c9b12010077423d267e764012a21f9376cd6e3a8b4561480acfd3612a03131bf").into(),
+		hex!("608ee94ae362a4731b8f76373f549e33b3fa9b00dc6dd88ba0318ec6b7b9d4eb").into(),
+		hex!("2e9692a242ed26e7af5d32846724cdac01f95246c84ae29696932e45b0b385bd").into(),
+		hex!("32356b691ea7847d8c86534bc28032255d66a26147d082999528399f03a20118").into(),
+	];
+	let block_roots_root =
+		H256(hex!("6bee1a05a832869442156ad8d785afead8f258553d817c807c01dfb59f9880fe"));
+	let block_roots_branch = [
+		hex!("8cdf3806e7d5b282cb1e3e2a6c99d9994457032d109416a7c07bffaeba0c788b").into(),
+		hex!("77dd462de5dd51044107f3cce17b1939930f82cd3d31af1cd9480e59a0b0db71").into(),
+		hex!("7c7fd2d48389b917e7585074b911fe92eaffd3993776383af6cddb7e7c48d488").into(),
+		hex!("fdbe7fc9ed520d77dc6f7a40718088d333f7a285cdba9527f3c8b4a6668e1d51").into(),
+		hex!("2e9692a242ed26e7af5d32846724cdac01f95246c84ae29696932e45b0b385bd").into(),
+		hex!("32356b691ea7847d8c86534bc28032255d66a26147d082999528399f03a20118").into(),
+	];
+	for (index, leaf, branch) in [
+		(VALIDATORS_INDEX, validators_root, validators_branch),
+		(BLOCK_ROOTS_INDEX, block_roots_root, block_roots_branch),
+	] {
+		let verify_branch = |branch: &[H256]| {
+			verify_merkle_branch(
+				leaf,
+				branch,
+				subtree_index(index),
+				generalized_index_length(index),
+				header.state_root,
+			)
+		};
+		assert!(verify_branch(&branch));
+		let mut wrong = branch;
+		wrong[0].0[0] ^= 1;
+		assert!(!verify_branch(&wrong));
+	}
 	let root = header.hash_tree_root().expect("valid mainnet header; qed");
 	let anchor = ext.execute_with(|| {
-		LatestFinalizedBlockRoot::<Test>::set(root);
+		EthereumBeaconClient::store_finalized_header(header, block_roots_root)
+			.expect("verified fixture header and block roots; qed");
+		let stored = EthereumBeaconClient::finalized_beacon_state(root)
+			.expect("fixture checkpoint was stored; qed");
+		assert_eq!(stored.block_roots_root, block_roots_root);
 		Checkpoint {
-			epoch: header.slot / SLOTS_PER_EPOCH as u64,
+			epoch: stored.slot / SLOTS_PER_EPOCH as u64,
 			root: EthereumBeaconClient::latest_finalized_block_root().0,
-			// A deployment must derive the starting accumulator from authenticated beacon state.
+			// The SSZ branch authenticates the registry. Its accumulator was rebuilt off-chain.
 			accumulator: hex!("2a2f530423298cf5057aac83b6508eaf9fccab85be9b4e9666f65931c640fae8"),
 		}
 	});

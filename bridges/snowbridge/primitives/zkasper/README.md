@@ -53,6 +53,21 @@ comes from zkasper. The program key and starting accumulator come from the archi
 Before trusting a proof, independently rebuild the guest, derive the accumulator from a trusted
 state and authenticate each [intermediate state root](https://github.com/zkasperlabs/zkasper/blob/6fe405aa535bb379614265e95c60943d9ccbf2ab/docs/shared/assumptions.md).
 
-The test leaves the stored checkpoint unchanged. Importing headers requires a verified
-`block_roots` branch for later ancestry checks. Skipped boundary slots need separate handling
-because the epoch boundary state can differ from the finalized block's post-state.
+## Checking the starting state
+
+The test verifies the SSZ branches for `validators` and `block_roots` against the mainnet
+header's state root before seeding the mock. It checks that the stored history commitment
+matches the fixture. The proof submission leaves this checkpoint unchanged.
+
+We reconstructed the fixture off-chain from [Nimbus era files](https://mainnet.era.nimbus.team/).
+At epoch 470062 the registry held 2,342,307 validators. Rebuilding the [zkasper accumulator](https://github.com/zkasperlabs/zkasper/blob/996816e2723dc8e0c6cd8441ea38497ce1be5b49/crates/common/src/acc.rs)
+from their public keys and effective balances reproduced the commitment used in this test.
+The registry branch alone cannot prove this conversion.
+
+A verifier also needs to check which state each accumulator update used. The
+[stream output](https://github.com/zkasperlabs/zkasper/blob/996816e2723dc8e0c6cd8441ea38497ce1be5b49/crates/common/src/types.rs#L877-L890)
+publishes the finalized boundary state root and both accumulator commitments. It omits
+the destination state root of the epoch diff. A consumer cannot compare that root with
+the next finalized boundary using these outputs alone. A production design needs this
+binding, including epochs where a missed first slot separates the boundary state from
+the checkpoint block's post-state.
