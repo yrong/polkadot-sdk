@@ -56,6 +56,7 @@ members = [
 	"bridges/snowbridge/primitives/merkle-tree",
 	"bridges/snowbridge/primitives/outbound-queue",
 	"bridges/snowbridge/primitives/verification",
+	"bridges/snowbridge/primitives/zkasper",
 	"bridges/snowbridge/runtime/runtime-common",
 	"bridges/snowbridge/runtime/test-common",
 	"bridges/snowbridge/test-utils",
@@ -1523,6 +1524,7 @@ xcm-runtime-apis = { path = "polkadot/xcm/xcm-runtime-apis", default-features = 
 xcm-simulator = { path = "polkadot/xcm/xcm-simulator", default-features = false }
 yet-another-parachain-runtime = { path = "cumulus/parachains/runtimes/testing/yet-another-parachain" }
 zeroize = { version = "1.7.0", default-features = false }
+zisk-verifier = { version = "=1.1.0-alpha", default-features = false }
 zombienet-configuration = { version = "0.5.2" }
 zombienet-orchestrator = { version = "0.5.2" }
 zombienet-sdk = { version = "0.5.2" }

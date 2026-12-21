@@ -1,0 +1,11 @@
+title: Experimental Wasm verification of zkasper finality proofs
+doc:
+  - audience: Runtime Dev
+    description: |
+      The Snowbridge verifier checks archived Ethereum mainnet finality proofs in Substrate
+      Wasmtime. The benchmark runtime imports a header into an isolated Ethereum client
+      and checks a historical Gateway receipt against it.
+      The verifier assumes the published program key and starting validator accumulator.
+crates:
+  - name: snowbridge-zkasper-verifier
+    bump: none
