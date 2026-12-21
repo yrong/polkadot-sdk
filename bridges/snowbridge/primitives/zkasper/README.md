@@ -31,10 +31,17 @@ cargo test --locked --release -p snowbridge-zkasper-verifier \
   --features runtime-benchmarks --test mainnet -- --nocapture --test-threads=1
 ```
 
-The benchmark pallet reads its expected checkpoint, verifies the proof, then stores the
-finalized checkpoint and the next expected checkpoint separately. The test checks that a
-missing anchor, a corrupt proof and a replay fail. The Ethereum client keeps its original
-checkpoint throughout.
+Each submission carries a ZisK proof, a beacon header, the `block_roots` commitment and its
+SSZ branch. The isolated pallet checks the header root against the expected checkpoint,
+verifies the branch against the header's state root and verifies the proof for that checkpoint.
+Only then does it store the finalized header and history commitment. It keeps the justified
+successor separate. The Ethereum client mock retains its original checkpoint.
+
+The test uses the Fulu mainnet layout. For [proof 470041](https://api.zkasper.com/v1/proofs/470041),
+slot 15041280 was empty. The checkpoint uses the [block at slot 15041279](https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/headers/15041279).
+The pallet keeps the epoch boundary state root separate from that block's post-state root.
+It rejects a valid history branch from the later boundary state.
+The proof's SHA-256 is `325ac043fed855c6b596e6b8e5cdf6ea55aca4d08d10566345bca3191892865f`.
 
 FRAME measures call decoding and dispatch with a signed origin. One run checks the result,
 a separate run tracks storage, and 31 timed runs measure the same call with fresh state.

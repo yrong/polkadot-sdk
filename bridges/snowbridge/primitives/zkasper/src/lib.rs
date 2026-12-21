@@ -29,6 +29,16 @@ pub struct Checkpoint {
 	pub accumulator: [u8; 32],
 }
 
+/// The checkpoint header and the authenticated root used for historical block proofs.
+#[cfg(feature = "runtime-benchmarks")]
+#[derive(Debug, Decode, Encode, PartialEq, codec::MaxEncodedLen, scale_info::TypeInfo)]
+pub struct FinalizedHeader {
+	pub epoch: u64,
+	pub header: snowbridge_beacon_primitives::BeaconHeader,
+	pub block_roots_root: sp_core::H256,
+	pub boundary_state_root: [u8; 32],
+}
+
 /// Only the input checkpoint is finalized. Its successor still needs another proof.
 #[derive(Debug, Decode, Encode, PartialEq, Eq)]
 pub struct Finalization {

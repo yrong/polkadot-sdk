@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod fixtures;
+
 use codec::{DecodeAll, Encode};
 use hex_literal::hex;
 use sc_executor::WasmExecutor;
 use snowbridge_beacon_primitives::{
 	merkle_proof::{generalized_index_length, subtree_index},
-	verify_merkle_branch, BeaconHeader,
+	verify_merkle_branch,
 };
 use snowbridge_pallet_ethereum_client::{
 	config::{electra::BLOCK_ROOTS_INDEX, SLOTS_PER_EPOCH},
@@ -50,14 +52,7 @@ fn call<R: DecodeAll>(
 #[test]
 fn verify_against_stored_checkpoint() {
 	let mut ext = new_tester();
-	let header = BeaconHeader {
-		slot: 15_041_984,
-		proposer_index: 1_435_396,
-		parent_root: hex!("f9e01028995cf8af5a319d5117a42a0868774bef54cfe62acae8cd338c0236b6")
-			.into(),
-		state_root: hex!("450095b739aca79af13cad624b3bacf3ab8fedfb1f99c348c3ef9a2b16cdb51e").into(),
-		body_root: hex!("e7378a109251f7b688efb12bfc90d69ebaafaf7059e817de615a2d5d969f1d2a").into(),
-	};
+	let (header, block_roots_root, block_roots_branch) = fixtures::header_and_history();
 	// Fulu retains the Electra layout. Use its validators and block roots indices for this fixture.
 	const VALIDATORS_INDEX: usize = 75;
 	let validators_root =
@@ -67,16 +62,6 @@ fn verify_against_stored_checkpoint() {
 		hex!("13547644b2429519bbf0bbfdf57f72b1810fc98c1e9f3da0289ea72ea342ea54").into(),
 		hex!("c9b12010077423d267e764012a21f9376cd6e3a8b4561480acfd3612a03131bf").into(),
 		hex!("608ee94ae362a4731b8f76373f549e33b3fa9b00dc6dd88ba0318ec6b7b9d4eb").into(),
-		hex!("2e9692a242ed26e7af5d32846724cdac01f95246c84ae29696932e45b0b385bd").into(),
-		hex!("32356b691ea7847d8c86534bc28032255d66a26147d082999528399f03a20118").into(),
-	];
-	let block_roots_root =
-		H256(hex!("6bee1a05a832869442156ad8d785afead8f258553d817c807c01dfb59f9880fe"));
-	let block_roots_branch = [
-		hex!("8cdf3806e7d5b282cb1e3e2a6c99d9994457032d109416a7c07bffaeba0c788b").into(),
-		hex!("77dd462de5dd51044107f3cce17b1939930f82cd3d31af1cd9480e59a0b0db71").into(),
-		hex!("7c7fd2d48389b917e7585074b911fe92eaffd3993776383af6cddb7e7c48d488").into(),
-		hex!("fdbe7fc9ed520d77dc6f7a40718088d333f7a285cdba9527f3c8b4a6668e1d51").into(),
 		hex!("2e9692a242ed26e7af5d32846724cdac01f95246c84ae29696932e45b0b385bd").into(),
 		hex!("32356b691ea7847d8c86534bc28032255d66a26147d082999528399f03a20118").into(),
 	];
@@ -150,29 +135,114 @@ fn verify_against_stored_checkpoint() {
 		use frame_support::storage::{storage_prefix, unhashed};
 		let expected_key = storage_prefix(b"Stream", b"Expected");
 		let finalized_key = storage_prefix(b"Stream", b"Finalized");
-		let submit = |ext: &mut dyn Externalities, proof: &[u8]| {
-			call::<bool>(&executor, ext, "submit_proof", proof)
-		};
-		assert!(!submit(&mut ext.ext(), PROOF));
+		let submit =
+			|ext: &mut dyn Externalities, proof: &[u8], header, history: H256, branch: &[H256]| {
+				call::<bool>(&executor, ext, "submit_proof", (proof, header, history, branch))
+			};
+		let branch = &block_roots_branch;
+		assert!(!submit(&mut ext.ext(), PROOF, header, block_roots_root, branch));
 		ext.execute_with(|| unhashed::put(&expected_key, &anchor));
+
+		let mut wrong_header = header;
+		wrong_header.proposer_index += 1;
+		assert!(!submit(&mut ext.ext(), PROOF, wrong_header, block_roots_root, branch));
+		assert!(!submit(&mut ext.ext(), PROOF, header, H256::zero(), branch));
+		assert!(!submit(&mut ext.ext(), PROOF, header, block_roots_root, &branch[1..]));
+		let mut wrong_branch = block_roots_branch;
+		wrong_branch[0].0[0] ^= 1;
+		assert!(!submit(&mut ext.ext(), PROOF, header, block_roots_root, &wrong_branch));
 		let mut corrupt = PROOF.to_vec();
 		corrupt[PROOF.len() / 2] ^= 1;
-		assert!(!submit(&mut ext.ext(), &corrupt));
+		assert!(!submit(&mut ext.ext(), &corrupt, header, block_roots_root, branch));
 		ext.execute_with(|| {
 			assert_eq!(unhashed::get(&expected_key), Some(anchor));
 			assert!(!unhashed::exists(&finalized_key));
 		});
-		assert!(submit(&mut ext.ext(), PROOF));
-		assert!(!submit(&mut ext.ext(), PROOF));
+		assert!(submit(&mut ext.ext(), PROOF, header, block_roots_root, branch));
+		assert!(!submit(&mut ext.ext(), PROOF, header, block_roots_root, branch));
 		ext.execute_with(|| {
 			assert_eq!(unhashed::get(&expected_key), Some(finalized.justified));
 			assert_eq!(
 				unhashed::get(&finalized_key),
-				Some((anchor.epoch, anchor.root, header.state_root.0))
+				Some(snowbridge_zkasper_verifier::FinalizedHeader {
+					epoch: anchor.epoch,
+					header,
+					block_roots_root,
+					boundary_state_root: header.state_root.0,
+				})
 			);
 		});
 	}
 	ext.execute_with(|| assert_eq!(EthereumBeaconClient::latest_finalized_block_root(), root));
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+#[test]
+fn skipped_boundary_uses_history_from_the_checkpoint_block() {
+	use frame_support::storage::{storage_prefix, unhashed};
+	use snowbridge_zkasper_verifier::FinalizedHeader;
+
+	let mut ext = new_tester();
+	let executor = WasmExecutor::<Hosts>::builder().build();
+	let proof = include_bytes!("470041.proof").as_slice();
+	let (header, block_roots_root, branch) = fixtures::skipped_boundary();
+	let expected = Checkpoint {
+		epoch: 470_040,
+		root: hex!("ecf75e1cbfb1062d5ac5806eadba19bb1ecb52cfe27b404fd015531b87bc683f"),
+		accumulator: hex!("c707668f86709ae75396ecbbb5ba497659a21d1da5e5cc603038ae00a4ace3ee"),
+	};
+	let boundary_state_root =
+		hex!("f241193f28395551e04bd9c4f7a48a024456addc4a14809e1c731c78d5c416d7");
+	assert_ne!(header.state_root.0, boundary_state_root);
+	let expected_key = storage_prefix(b"Stream", b"Expected");
+	let finalized_key = storage_prefix(b"Stream", b"Finalized");
+	ext.execute_with(|| unhashed::put(&expected_key, &expected));
+
+	let (wrong_root, wrong_branch) = fixtures::boundary_history();
+	assert!(verify_merkle_branch(
+		wrong_root,
+		&wrong_branch,
+		subtree_index(BLOCK_ROOTS_INDEX),
+		generalized_index_length(BLOCK_ROOTS_INDEX),
+		boundary_state_root.into()
+	));
+	assert!(!call::<bool>(
+		&executor,
+		&mut ext.ext(),
+		"submit_proof",
+		(proof, header, wrong_root, wrong_branch.as_slice())
+	));
+	ext.execute_with(|| {
+		assert_eq!(unhashed::get(&expected_key), Some(expected));
+		assert!(!unhashed::exists(&finalized_key));
+	});
+	assert!(call::<bool>(
+		&executor,
+		&mut ext.ext(),
+		"submit_proof",
+		(proof, header, block_roots_root, branch.as_slice())
+	));
+	ext.execute_with(|| {
+		assert_eq!(
+			unhashed::get(&finalized_key),
+			Some(FinalizedHeader {
+				epoch: expected.epoch,
+				header,
+				block_roots_root,
+				boundary_state_root,
+			})
+		);
+		assert_eq!(
+			unhashed::get(&expected_key),
+			Some(Checkpoint {
+				epoch: 470_041,
+				root: hex!("d5ee9c0c2b83ee4ea8b49d699c6b948d1408206944254cb5b45ffcf960ec23f9"),
+				accumulator: hex!(
+					"7632dbc62be410fe6197461895fbd5bc6386666719576f691ca2be42d510b33e"
+				),
+			})
+		);
+	});
 }
 
 #[cfg(feature = "runtime-benchmarks")]

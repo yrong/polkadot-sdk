@@ -2,14 +2,27 @@
 
 //! Isolated benchmark runtime. These checkpoints cannot authorize Snowbridge messages.
 
-use crate::{verifier::PROOF_BYTES, verify, Checkpoint};
+#[path = "../tests/fixtures/mod.rs"]
+mod fixtures;
+
+use crate::{verifier::PROOF_BYTES, verify, Checkpoint, FinalizedHeader};
 use alloc::vec::Vec;
 use frame_benchmarking::{v2::*, BenchmarkResult, Benchmarking};
 use frame_support::{derive_impl, pallet_prelude::*};
 use frame_system::{ensure_signed, pallet_prelude::OriginFor, RawOrigin};
 use hex_literal::hex;
 use pallet::*;
+use snowbridge_beacon_primitives::{
+	merkle_proof::{generalized_index_length, subtree_index},
+	verify_merkle_branch, BeaconHeader,
+};
+use sp_core::H256;
 use sp_runtime::{generic, traits::BlakeTwo256};
+
+// This benchmark uses only Fulu mainnet headers.
+const BLOCK_ROOTS_INDEX: usize = 69;
+const SLOTS_PER_EPOCH: u64 = 32;
+type Branch = [H256; generalized_index_length(BLOCK_ROOTS_INDEX)];
 
 type Proof = BoundedVec<u8, ConstU32<PROOF_BYTES>>;
 
@@ -27,11 +40,13 @@ mod pallet {
 	pub type Expected<T> = StorageValue<_, Checkpoint>;
 
 	#[pallet::storage]
-	pub type Finalized<T> = StorageValue<_, (u64, [u8; 32], [u8; 32])>;
+	pub type Finalized<T> = StorageValue<_, FinalizedHeader>;
 
 	#[pallet::error]
 	pub enum Error<T> {
 		MissingCheckpoint,
+		InvalidHeader,
+		InvalidHistory,
 		InvalidProof,
 	}
 
@@ -39,11 +54,44 @@ mod pallet {
 	impl<T: Config> Pallet<T> {
 		#[pallet::call_index(0)]
 		#[pallet::weight(Weight::MAX)]
-		pub fn submit(origin: OriginFor<T>, proof: Proof) -> DispatchResult {
+		pub fn submit(
+			origin: OriginFor<T>,
+			proof: Proof,
+			header: BeaconHeader,
+			block_roots_root: H256,
+			branch: Branch,
+		) -> DispatchResult {
 			ensure_signed(origin)?;
 			let expected = Expected::<T>::get().ok_or(Error::<T>::MissingCheckpoint)?;
+			let boundary =
+				expected.epoch.checked_mul(SLOTS_PER_EPOCH).ok_or(Error::<T>::InvalidHeader)?;
+			ensure!(header.slot <= boundary, Error::<T>::InvalidHeader);
+			let root = header.hash_tree_root().map_err(|_| Error::<T>::InvalidHeader)?;
+			ensure!(root.0 == expected.root, Error::<T>::InvalidHeader);
+			ensure!(
+				verify_merkle_branch(
+					block_roots_root,
+					&branch,
+					subtree_index(BLOCK_ROOTS_INDEX),
+					generalized_index_length(BLOCK_ROOTS_INDEX),
+					header.state_root,
+				),
+				Error::<T>::InvalidHistory
+			);
 			let result = verify(&expected, &proof).ok_or(Error::<T>::InvalidProof)?;
-			Finalized::<T>::put((expected.epoch, expected.root, result.boundary_state_root));
+			// A missed boundary slot advances the state without changing the checkpoint block.
+			if header.slot == boundary {
+				ensure!(
+					header.state_root.0 == result.boundary_state_root,
+					Error::<T>::InvalidHeader
+				);
+			}
+			Finalized::<T>::put(FinalizedHeader {
+				epoch: expected.epoch,
+				header,
+				block_roots_root,
+				boundary_state_root: result.boundary_state_root,
+			});
 			Expected::<T>::put(result.justified);
 			Ok(())
 		}
@@ -87,16 +135,19 @@ mod benchmarks {
 			.try_into()
 			.expect("published proof fits the call bound; qed");
 
+		let (header, block_roots_root, branch) = fixtures::header_and_history();
+
 		#[extrinsic_call]
-		_(RawOrigin::Signed(caller), proof);
+		_(RawOrigin::Signed(caller), proof, header, block_roots_root, branch);
 
 		assert_eq!(
 			Finalized::<T>::get(),
-			Some((
-				checkpoint.epoch,
-				checkpoint.root,
-				hex!("450095b739aca79af13cad624b3bacf3ab8fedfb1f99c348c3ef9a2b16cdb51e")
-			))
+			Some(FinalizedHeader {
+				epoch: checkpoint.epoch,
+				header,
+				block_roots_root,
+				boundary_state_root: header.state_root.0,
+			})
 		);
 		assert_eq!(
 			Expected::<T>::get(),
@@ -112,9 +163,10 @@ mod benchmarks {
 }
 
 sp_core::wasm_export_functions! {
-	fn submit_proof(proof: Vec<u8>) -> bool {
+	fn submit_proof(proof: Vec<u8>, header: BeaconHeader, block_roots_root: H256, branch: Vec<H256>) -> bool {
 		let Ok(proof) = Proof::try_from(proof) else { return false };
-		Stream::submit(RuntimeOrigin::signed(1), proof).is_ok()
+		let Ok(branch) = Branch::try_from(branch) else { return false };
+		Stream::submit(RuntimeOrigin::signed(1), proof, header, block_roots_root, branch).is_ok()
 	}
 
 	fn benchmark_submission(verify_result: bool, repeats: u32) -> Vec<BenchmarkResult> {
