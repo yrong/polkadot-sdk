@@ -3,7 +3,8 @@ doc:
   - audience: Runtime Dev
     description: |
       The Snowbridge verifier checks archived Ethereum mainnet finality proofs in Substrate
-      Wasmtime. The test uses a mock Ethereum client and leaves its checkpoint unchanged.
+      Wasmtime. The benchmark runtime imports a header into an isolated Ethereum client
+      and checks a historical Gateway receipt against it.
       The verifier assumes the published program key and starting validator accumulator.
 crates:
   - name: snowbridge-zkasper-verifier

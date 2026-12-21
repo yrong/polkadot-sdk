@@ -94,7 +94,7 @@ fn verify_against_stored_checkpoint() {
 			epoch: stored.slot / SLOTS_PER_EPOCH as u64,
 			root: EthereumBeaconClient::latest_finalized_block_root().0,
 			// The SSZ branch authenticates the registry. Its accumulator was rebuilt off-chain.
-			accumulator: hex!("2a2f530423298cf5057aac83b6508eaf9fccab85be9b4e9666f65931c640fae8"),
+			accumulator: fixtures::ACCUMULATOR,
 		}
 	});
 
@@ -247,6 +247,65 @@ fn skipped_boundary_uses_history_from_the_checkpoint_block() {
 
 #[cfg(feature = "runtime-benchmarks")]
 #[test]
+fn gateway_receipt_requires_verified_ancestor() {
+	use frame_support::storage::{storage_prefix, unhashed};
+	use snowbridge_verification_primitives::EventProof;
+
+	let mut ext = new_tester();
+	let executor = WasmExecutor::<Hosts>::builder().build();
+	let event = EventProof::decode_all(&mut &include_bytes!("gateway-event.proof")[..])
+		.expect("archived Gateway event and proofs; qed");
+	let nonce = |ext: &mut dyn Externalities, event: &EventProof| {
+		call::<Option<u64>>(&executor, ext, "gateway_nonce", event)
+	};
+	assert_eq!(event.proof.execution_proof.header.slot, 15_041_177);
+	assert_eq!(event.event_log.tx_index, 118);
+	assert_eq!(nonce(&mut ext.ext(), &event), None);
+
+	let (header, block_roots_root, branch) = fixtures::header_and_history();
+	let expected = Checkpoint {
+		epoch: header.slot / SLOTS_PER_EPOCH as u64,
+		root: header.hash_tree_root().expect("mainnet header; qed").0,
+		accumulator: fixtures::ACCUMULATOR,
+	};
+	ext.execute_with(|| unhashed::put(&storage_prefix(b"Stream", b"Expected"), &expected));
+	assert_eq!(nonce(&mut ext.ext(), &event), None);
+	let submit = |ext: &mut dyn Externalities, proof: &[u8]| {
+		call::<bool>(
+			&executor,
+			ext,
+			"submit_proof",
+			(proof, header, block_roots_root, branch.as_slice()),
+		)
+	};
+	let mut corrupt = PROOF.to_vec();
+	corrupt[PROOF.len() / 2] ^= 1;
+	assert!(!submit(&mut ext.ext(), &corrupt));
+	assert_eq!(nonce(&mut ext.ext(), &event), None);
+	assert!(submit(&mut ext.ext(), PROOF));
+	assert_eq!(nonce(&mut ext.ext(), &event), Some(765));
+
+	let reject = |ext: &mut dyn Externalities, change: fn(&mut EventProof)| {
+		let mut bad = event.clone();
+		change(&mut bad);
+		assert_eq!(nonce(ext, &bad), None);
+	};
+	reject(&mut ext.ext(), |e| e.proof.execution_proof.header.proposer_index += 1);
+	reject(&mut ext.ext(), |e| {
+		let ancestry =
+			e.proof.execution_proof.ancestry_proof.as_mut().expect("historical block; qed");
+		ancestry.header_branch[0].0[0] ^= 1;
+	});
+	reject(&mut ext.ext(), |e| e.proof.execution_proof.execution_branch[0].0[0] ^= 1);
+	reject(&mut ext.ext(), |e| e.proof.receipt_proof[0][0] ^= 1);
+	reject(&mut ext.ext(), |e| e.event_log.tx_index += 1);
+	reject(&mut ext.ext(), |e| e.event_log.address.0[0] ^= 1);
+	reject(&mut ext.ext(), |e| e.event_log.topics[0].0[0] ^= 1);
+	reject(&mut ext.ext(), |e| e.event_log.data[31] ^= 1);
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+#[test]
 fn benchmark_submission() {
 	use frame_benchmarking::{Analysis, BenchmarkResult, BenchmarkSelector};
 	use sc_client_db::BenchmarkingState;
@@ -268,7 +327,7 @@ fn benchmark_submission() {
 	let measured = run(true, false, 1);
 	let db = &measured[0];
 	assert!(db.proof_size > 0);
-	assert_eq!((db.reads, db.writes), (1, 2));
+	assert_eq!((db.reads, db.writes), (7, 8));
 	let results = run(false, false, 31);
 	let analysis = Analysis::median_slopes(&results, BenchmarkSelector::ExtrinsicTime)
 		.expect("fixed-size proof benchmark; qed");

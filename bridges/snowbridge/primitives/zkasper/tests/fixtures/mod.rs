@@ -4,6 +4,9 @@ use hex_literal::hex;
 use snowbridge_beacon_primitives::BeaconHeader;
 use sp_core::H256;
 
+pub const ACCUMULATOR: [u8; 32] =
+	hex!("2a2f530423298cf5057aac83b6508eaf9fccab85be9b4e9666f65931c640fae8");
+
 pub fn header_and_history() -> (BeaconHeader, H256, [H256; 6]) {
 	let header = BeaconHeader {
 		slot: 15_041_984,

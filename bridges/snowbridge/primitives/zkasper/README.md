@@ -29,7 +29,8 @@ the intervening validator changes before advancing past the gap.
 
 ## FRAME submission benchmark
 
-Run the isolated Wasm pallet with the same mainnet proof.
+Run the isolated Wasm pallet and Gateway receipt test. If `solc` is unavailable, set
+`SKIP_PALLET_REVIVE_FIXTURES=1` to skip unrelated Solidity fixtures.
 
 ```sh
 cargo test --locked --release -p snowbridge-zkasper-verifier \
@@ -40,7 +41,8 @@ Each submission carries a ZisK proof, a beacon header, the `block_roots` commitm
 SSZ branch. The isolated pallet checks the header root against the expected checkpoint,
 verifies the branch against the header's state root and verifies the proof for that checkpoint.
 Only then does it store the finalized header and history commitment. It keeps the justified
-successor separate. The Ethereum client mock retains its original checkpoint.
+successor separate. The original mock retains its checkpoint. The benchmark writes the verified header to a
+separate Ethereum client instance.
 
 The test uses the Fulu mainnet layout. For [proof 470041](https://api.zkasper.com/v1/proofs/470041),
 slot 15041280 was empty. The checkpoint uses the [block at slot 15041279](https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/headers/15041279).
@@ -54,9 +56,27 @@ The output reports median reference time, p95 latency and the storage proof size
 for the proof payload separately when estimating block space.
 
 This isolated pallet uses a placeholder weight and runs only in the benchmark module.
-The results exclude transaction signature checks, fees, message ancestry and the cost of
-importing a header into the Ethereum client. Production weights require the complete call
-benchmarked against the target runtime.
+The benchmark includes writing the checkpoint to the isolated Ethereum client. It excludes
+transaction signature checks, fees and receipt verification. Production weights require
+benchmarking the complete call on the target runtime.
+
+## Mainnet Gateway receipt
+
+The isolated Ethereum client starts empty.
+The Gateway event must fail before proof submission and after a rejected proof.
+Only a successful ZK submission supplies the finalized header and history commitment to this
+instance. The test then uses Snowbridge's existing ancestry, execution and receipt verification,
+decodes the V2 message and checks the mainnet Gateway address and nonce 765.
+It stops before queue processing, rewards or XCM dispatch.
+
+The fixture `gateway-event.proof` is a SCALE-encoded `EventProof` for
+[transaction 118 in block 25803747](https://etherscan.io/tx/0x52551c10baada67d496f5d5991b6e24e7348a1ce3fca7d593966e9fcd210f6b1).
+The [beacon block at slot 15041177](https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/headers/15041177)
+is an ancestor of the checkpoint at slot 15041984. We used the
+[Nimbus consensus archive](https://mainnet.era.nimbus.team/) to build the beacon and execution
+branches and reconstructed the receipts trie from all 230 receipts in the
+[Nimbus execution archive](https://mainnet.ere.nimbus.team/). The reconstructed receipts
+root matched the execution payload.
 
 ## Trust assumptions
 

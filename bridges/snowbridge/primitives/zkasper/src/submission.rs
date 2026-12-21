@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Isolated benchmark runtime. These checkpoints cannot authorize Snowbridge messages.
+//! Isolated benchmark runtime for header import and historical Gateway receipt verification.
 
 #[path = "../tests/fixtures/mod.rs"]
 mod fixtures;
@@ -14,14 +14,17 @@ use hex_literal::hex;
 use pallet::*;
 use snowbridge_beacon_primitives::{
 	merkle_proof::{generalized_index_length, subtree_index},
-	verify_merkle_branch, BeaconHeader,
+	verify_merkle_branch, BeaconHeader, Fork, ForkVersions,
 };
+use snowbridge_inbound_queue_primitives::v2::Message;
+use snowbridge_pallet_ethereum_client::{
+	self as ethereum_client,
+	config::{electra::BLOCK_ROOTS_INDEX, SLOTS_PER_EPOCH},
+};
+use snowbridge_verification_primitives::{EventProof, Verifier};
 use sp_core::H256;
 use sp_runtime::{generic, traits::BlakeTwo256};
 
-// This benchmark uses only Fulu mainnet headers.
-const BLOCK_ROOTS_INDEX: usize = 69;
-const SLOTS_PER_EPOCH: u64 = 32;
 type Branch = [H256; generalized_index_length(BLOCK_ROOTS_INDEX)];
 
 type Proof = BoundedVec<u8, ConstU32<PROOF_BYTES>>;
@@ -31,7 +34,7 @@ mod pallet {
 	use super::*;
 
 	#[pallet::config]
-	pub trait Config: frame_system::Config {}
+	pub trait Config: frame_system::Config + ethereum_client::Config {}
 
 	#[pallet::pallet]
 	pub struct Pallet<T>(_);
@@ -63,8 +66,10 @@ mod pallet {
 		) -> DispatchResult {
 			ensure_signed(origin)?;
 			let expected = Expected::<T>::get().ok_or(Error::<T>::MissingCheckpoint)?;
-			let boundary =
-				expected.epoch.checked_mul(SLOTS_PER_EPOCH).ok_or(Error::<T>::InvalidHeader)?;
+			let boundary = expected
+				.epoch
+				.checked_mul(SLOTS_PER_EPOCH as u64)
+				.ok_or(Error::<T>::InvalidHeader)?;
 			ensure!(header.slot <= boundary, Error::<T>::InvalidHeader);
 			let root = header.hash_tree_root().map_err(|_| Error::<T>::InvalidHeader)?;
 			ensure!(root.0 == expected.root, Error::<T>::InvalidHeader);
@@ -86,6 +91,7 @@ mod pallet {
 					Error::<T>::InvalidHeader
 				);
 			}
+			ethereum_client::Pallet::<T>::store_finalized_header(header, block_roots_root)?;
 			Finalized::<T>::put(FinalizedHeader {
 				epoch: expected.epoch,
 				header,
@@ -107,6 +113,7 @@ frame_support::construct_runtime!(
 	pub enum Runtime {
 		System: frame_system,
 		Stream: pallet,
+		ArchiveClient: ethereum_client::{Pallet, Storage, Event<T>},
 	}
 );
 
@@ -116,6 +123,27 @@ impl frame_system::Config for Runtime {
 }
 
 impl Config for Runtime {}
+
+frame_support::parameter_types! {
+	// The benchmark covers Fulu mainnet receipts, which commit to execution payload headers.
+	pub const MainnetForks: ForkVersions = ForkVersions {
+		genesis: Fork { version: hex!("00000000"), epoch: 0 },
+		altair: Fork { version: hex!("01000000"), epoch: 74_240 },
+		bellatrix: Fork { version: hex!("02000000"), epoch: 144_896 },
+		capella: Fork { version: hex!("03000000"), epoch: 194_048 },
+		deneb: Fork { version: hex!("04000000"), epoch: 269_568 },
+		electra: Fork { version: hex!("05000000"), epoch: 364_032 },
+		fulu: Fork { version: hex!("06000000"), epoch: 411_392 },
+		gloas: Fork { version: hex!("07000000"), epoch: u64::MAX },
+	};
+}
+
+impl ethereum_client::Config for Runtime {
+	type RuntimeEvent = RuntimeEvent;
+	type ForkVersions = MainnetForks;
+	type FreeHeadersInterval = ();
+	type WeightInfo = ();
+}
 
 #[benchmarks]
 mod benchmarks {
@@ -127,7 +155,7 @@ mod benchmarks {
 		let checkpoint = Checkpoint {
 			epoch: 470_062,
 			root: hex!("ad88468403497c2d897d664fb43dabee6be6a6b9a4bf776ac43a488280c510d2"),
-			accumulator: hex!("2a2f530423298cf5057aac83b6508eaf9fccab85be9b4e9666f65931c640fae8"),
+			accumulator: fixtures::ACCUMULATOR,
 		};
 		Expected::<T>::put(checkpoint);
 		let proof: Proof = include_bytes!("../tests/470063.proof")
@@ -140,6 +168,7 @@ mod benchmarks {
 		#[extrinsic_call]
 		_(RawOrigin::Signed(caller), proof, header, block_roots_root, branch);
 
+		assert_eq!(ethereum_client::LatestFinalizedBlockRoot::<T>::get().0, checkpoint.root);
 		assert_eq!(
 			Finalized::<T>::get(),
 			Some(FinalizedHeader {
@@ -167,6 +196,12 @@ sp_core::wasm_export_functions! {
 		let Ok(proof) = Proof::try_from(proof) else { return false };
 		let Ok(branch) = Branch::try_from(branch) else { return false };
 		Stream::submit(RuntimeOrigin::signed(1), proof, header, block_roots_root, branch).is_ok()
+	}
+
+	fn gateway_nonce(event: EventProof) -> Option<u64> {
+		ArchiveClient::verify(&event.event_log, &event.proof).ok()?;
+		let message = Message::try_from(&event.event_log).ok()?;
+		(message.gateway.0 == hex!("27ca963c279c93801941e1eb8799c23f407d68e7")).then_some(message.nonce)
 	}
 
 	fn benchmark_submission(verify_result: bool, repeats: u32) -> Vec<BenchmarkResult> {
