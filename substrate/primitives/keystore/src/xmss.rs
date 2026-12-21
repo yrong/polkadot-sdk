@@ -24,7 +24,7 @@ pub struct Keys {
 
 struct Signer {
 	key: LeanXmssExpandedSecretKey,
-	set_id: u64,
+	sets: RangeInclusive<u64>,
 	history: History,
 }
 
@@ -76,6 +76,19 @@ impl Keys {
 		set_id: u64,
 		heights: RangeInclusive<u32>,
 	) -> Result<[u8; PUB_KEY_SIZE], Error> {
+		self.generate_for_sessions(set_id..=set_id, heights)
+	}
+
+	/// Provision one key for consecutive BEEFY sets. The worker selects members of
+	/// the active set. Both bounds apply even if the key remains registered.
+	pub fn generate_for_sessions(
+		&self,
+		sets: RangeInclusive<u64>,
+		heights: RangeInclusive<u32>,
+	) -> Result<[u8; PUB_KEY_SIZE], Error> {
+		if sets.is_empty() {
+			return Err(Error::ValidationError("Invalid XMSS validator set range".into()));
+		}
 		// Reserve the preceding leaf for session key ownership, outside the voting window.
 		let reserved = heights
 			.start()
@@ -83,7 +96,7 @@ impl Keys {
 			.filter(|_| !heights.is_empty())
 			.ok_or_else(|| Error::ValidationError("Invalid XMSS voting range".into()))?;
 		let mut seed = rand::random();
-		let result = self.insert(&seed, set_id, reserved..=*heights.end());
+		let result = self.insert(&seed, sets, reserved..=*heights.end());
 		lean_xmss::internals::wipe(&mut seed);
 		result
 	}
@@ -91,7 +104,7 @@ impl Keys {
 	fn insert(
 		&self,
 		seed: &lean_xmss::SecretKey,
-		set_id: u64,
+		sets: RangeInclusive<u64>,
 		leaves: RangeInclusive<u32>,
 	) -> Result<[u8; PUB_KEY_SIZE], Error> {
 		let key = LeanXmssExpandedSecretKey::pruned(seed, leaves)
@@ -101,12 +114,12 @@ impl Keys {
 		#[cfg(feature = "xmss-local")]
 		let history = match &self.directory {
 			Some(dir) => History::Local(
-				dir.create(public, seed, set_id, &key.leaf_indices())
+				dir.create(public, seed, &sets, &key.leaf_indices())
 					.map_err(local::storage_error)?,
 			),
 			None => history,
 		};
-		let signer = Signer { key, set_id, history };
+		let signer = Signer { key, sets, history };
 		self.signers.lock().insert(public, Some(Box::new(signer)));
 		Ok(public)
 	}
@@ -159,7 +172,7 @@ impl Keys {
 	) -> Result<Option<Vec<u8>>, Error> {
 		let mut keys = self.signers.lock();
 		let Some(signer) = self.signer(&mut keys, public)? else { return Ok(None) };
-		if signer.set_id != set_id {
+		if !signer.sets.contains(&set_id) {
 			return Err(Error::ValidationError("Wrong XMSS validator set".into()));
 		}
 		let leaves = signer.key.leaf_indices();

@@ -222,6 +222,13 @@ mod tests {
 	use super::*;
 	use crate::{known_payloads::MMR_ROOT_ID, Payload};
 	use sp_keystore::{testing::MemoryKeystore, KeystoreExt};
+	use sp_runtime::traits::OpaqueKeys;
+
+	sp_runtime::impl_opaque_keys! {
+		pub struct SessionKeys {
+			pub beefy: Public,
+		}
+	}
 
 	#[test]
 	fn a_second_payload_would_change_the_message_for_the_same_mmr_root() {
@@ -239,7 +246,8 @@ mod tests {
 	fn queued_set_and_ownership_cannot_reuse_a_voting_leaf() {
 		let store: KeystorePtr = MemoryKeystore::new().into();
 		let keys = store.beefy_xmss().expect("memory store supports XMSS; qed");
-		let mut current = Public(keys.generate(3, 100..=102).expect("valid range; qed"));
+		let current =
+			Public(keys.generate_for_sessions(2..=3, 100..=102).expect("valid ranges; qed"));
 		let next = Public(keys.generate(4, 102..=104).expect("valid range; qed"));
 		assert_ne!(current, next);
 		let mut ext = sp_io::TestExternalities::default();
@@ -253,18 +261,24 @@ mod tests {
 				}
 				.encode()
 			};
-			let pop = current.generate_proof_of_possession(b"alice").expect("first proof; qed");
+			let mut session = SessionKeys { beefy: current };
+			let pop = session.create_ownership_proof(b"alice").expect("first proof; qed");
+			assert!(session.ownership_proof_is_valid(b"alice", &pop.encode()));
 			assert!(current.verify_proof_of_possession(b"alice", &pop));
 			assert!(!current.verify_proof_of_possession(b"bob", &pop));
-			assert!(current.generate_proof_of_possession(b"bob").is_none());
+			assert!(session.create_ownership_proof(b"bob").is_err());
 			assert!(current.sign(&vote(99, 3)).is_none());
-			assert!(current.sign(&vote(100, 3)).is_some());
-			assert_eq!(current.generate_proof_of_possession(b"alice"), Some(pop));
+			let sig = current.sign(&vote(100, 2)).expect("first set; qed");
+			assert!(BeefyAuthorityId::verify(&current, &sig, &vote(100, 2)));
+			assert!(!BeefyAuthorityId::verify(&current, &sig, &vote(100, 3)));
+			assert!(current.sign(&vote(100, 3)).is_none());
+			assert_eq!(session.create_ownership_proof(b"alice"), Ok(pop));
 			assert!(next.sign(&vote(102, 3)).is_none());
 			assert!(current.sign(&vote(102, 4)).is_none());
 			assert!(next.sign(&vote(102, 4)).is_some());
 			// A delayed vote still uses the old set's key.
-			assert!(current.sign(&vote(101, 3)).is_some());
+			let sig = current.sign(&vote(101, 3)).expect("second set; qed");
+			assert!(BeefyAuthorityId::verify(&current, &sig, &vote(101, 3)));
 		});
 	}
 }

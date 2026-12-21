@@ -78,26 +78,30 @@ impl Directory {
 
 	pub(super) fn load(&self, public: [u8; PUB_KEY_SIZE]) -> io::Result<Signer> {
 		let file = self.key_file(public);
-		let (seed, record) = file.read()?;
+		let (seed, record, last_set) = file.read()?;
 		let key = LeanXmssExpandedSecretKey::pruned(&seed, record.first..=record.end)
 			.ok_or_else(invalid_record)?;
 		if key.public_key().to_bytes() != public {
 			return Err(invalid_record());
 		}
-		Ok(Signer { key, set_id: record.set_id, history: History::Local(file) })
+		Ok(Signer { key, sets: record.set_id..=last_set, history: History::Local(file) })
 	}
 
 	pub(super) fn create(
 		&self,
 		public: [u8; PUB_KEY_SIZE],
 		seed: &SecretKey,
-		set_id: u64,
+		sets: &RangeInclusive<u64>,
 		leaves: &RangeInclusive<u32>,
 	) -> io::Result<KeyFile> {
 		let file = self.key_file(public);
-		let record =
-			Record { set_id, first: *leaves.start(), end: *leaves.end(), usage: Usage::default() };
-		file.write(seed, &record, true)?;
+		let record = Record {
+			set_id: *sets.start(),
+			first: *leaves.start(),
+			end: *leaves.end(),
+			usage: Usage::default(),
+		};
+		file.write(seed, &record, *sets.end(), true)?;
 		Ok(file)
 	}
 }
@@ -107,7 +111,7 @@ impl KeyFile {
 		Aes256Gcm::new((&*self.encryption_key).into())
 	}
 
-	fn read(&self) -> io::Result<(Zeroizing<SecretKey>, Record)> {
+	fn read(&self) -> io::Result<(Zeroizing<SecretKey>, Record, u64)> {
 		let bytes = fs::read(&self.path)?;
 		let (nonce, encrypted) = bytes.split_first_chunk::<12>().ok_or_else(invalid_record)?;
 		let mut plain = Zeroizing::new(encrypted.to_vec());
@@ -117,19 +121,36 @@ impl KeyFile {
 		let (seed, mut encoded) = plain
 			.split_first_chunk::<{ lean_xmss::SECRET_KEY_LEN }>()
 			.ok_or_else(invalid_record)?;
-		let record = Record::decode_all(&mut encoded).map_err(|_| invalid_record())?;
-		Ok((Zeroizing::new(*seed), record))
+		let record = Record::decode(&mut encoded).map_err(|_| invalid_record())?;
+		// Single-set records end after the usage and stay restricted to that set.
+		let last_set = if encoded.is_empty() {
+			record.set_id
+		} else {
+			u64::decode_all(&mut encoded).map_err(|_| invalid_record())?
+		};
+		Ok((Zeroizing::new(*seed), record, last_set))
 	}
 
 	fn directory(&self) -> &Path {
 		self.path.parent().expect("key files always have a parent directory; qed")
 	}
 
-	fn write(&self, seed: &SecretKey, record: &Record, create: bool) -> io::Result<()> {
+	fn write(
+		&self,
+		seed: &SecretKey,
+		record: &Record,
+		last_set: u64,
+		create: bool,
+	) -> io::Result<()> {
 		let nonce: [u8; 12] = rand::random();
-		let mut bytes = Zeroizing::new(Vec::with_capacity(seed.len() + record.encoded_size() + 16));
+		let mut bytes = Zeroizing::new(Vec::with_capacity(
+			seed.len() + record.encoded_size() + last_set.encoded_size() + 16,
+		));
 		bytes.extend_from_slice(seed);
 		record.encode_to(&mut *bytes);
+		if last_set != record.set_id {
+			last_set.encode_to(&mut *bytes);
+		}
 		self.cipher()
 			.encrypt_in_place(Nonce::from_slice(&nonce), PREFIX.as_bytes(), &mut *bytes)
 			.map_err(|_| io::Error::other("Cannot encrypt XMSS record"))?;
@@ -149,9 +170,9 @@ impl KeyFile {
 		// Lock the stable directory inode, since every successful update replaces the key file.
 		let directory = File::open(self.directory()).map_err(storage_error)?;
 		directory.lock().map_err(storage_error)?;
-		let (seed, mut record) = self.read().map_err(storage_error)?;
+		let (seed, mut record, last_set) = self.read().map_err(storage_error)?;
 		record.usage.reserve(height, message)?;
-		self.write(&seed, &record, false).map_err(storage_error)
+		self.write(&seed, &record, last_set, false).map_err(storage_error)
 	}
 }
 
@@ -176,6 +197,32 @@ mod tests {
 		assert!(keys.sign(&current, 8, 102, &[1; 40]).unwrap().is_some());
 		assert!(keys.signers.lock()[&current].is_some());
 		assert!(keys.signers.lock()[&old].is_none());
+	}
+
+	#[test]
+	fn session_change_keeps_one_signing_history_after_restart() {
+		let dir = tempfile::tempdir().unwrap();
+		let open = || Keys::open(dir.path().into(), None).unwrap();
+		let keys = open();
+		assert!(keys.generate_for_sessions(RangeInclusive::new(8, 7), 100..=102).is_err());
+		let key = keys.generate_for_sessions(7..=8, 100..=102).unwrap();
+		let ownership = keys.prove_ownership(&key, &[1; 40]).unwrap();
+		assert!(keys.sign(&key, 7, 100, &[2; 40]).unwrap().is_some());
+		drop(keys);
+
+		let keys = open();
+		assert_eq!(keys.prove_ownership(&key, &[1; 40]), Some(ownership));
+		assert!(keys.prove_ownership(&key, &[2; 40]).is_none());
+		assert!(keys.sign(&key, 8, 100, &[3; 40]).is_err());
+		assert!(keys.sign(&key, 6, 101, &[3; 40]).is_err());
+		assert!(keys.sign(&key, 9, 101, &[3; 40]).is_err());
+		assert!(keys.sign(&key, 8, 103, &[3; 40]).is_err());
+		let vote = keys.sign(&key, 8, 102, &[3; 40]).unwrap().unwrap();
+		drop(keys);
+
+		let keys = open();
+		assert_eq!(keys.sign(&key, 8, 102, &[3; 40]).unwrap(), Some(vote));
+		assert!(keys.sign(&key, 7, 101, &[2; 40]).is_err());
 	}
 
 	#[test]
