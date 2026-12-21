@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Experimental leanXMSS signing for BEEFY commitments with u32 block numbers.
-//! Keys are provisioned explicitly on the node. Session key generation is unsupported.
+//! Wrap session key generation in [`VotingWindow::using`] to provision a fresh node key.
 
 use super::{AuthorityIdBound, BeefyAuthorityId, Commitment, RuntimeAppPublic, BEEFY_KEY_TYPE};
 use alloc::vec::Vec;
@@ -103,11 +103,34 @@ impl fmt::Display for Public {
 	}
 }
 
-fn ownership_message(owner: &[u8]) -> Message {
-	let mut message = [0; lean_xmss::MESSAGE_LEN];
-	message[..32].copy_from_slice(&sp_crypto_hashing::keccak_256(owner));
-	message[32..].copy_from_slice(b"BEEFYPOP");
-	message
+/// Maximum lifetime from provisioning, including the wait for session activation.
+pub struct VotingWindow {
+	/// Number of future BEEFY sets.
+	pub sets: u64,
+	/// Number of future voting heights.
+	pub blocks: u32,
+}
+
+environmental::environmental!(WINDOW: (u64, u64, u32, u32));
+
+impl VotingWindow {
+	/// Seven days at four hours per set and six seconds per block, including queue time.
+	pub const POLKADOT_WEEK: Self = Self { sets: 7 * 6, blocks: 7 * 24 * 60 * 60 / 6 };
+
+	/// Supply the current BEEFY set and block to the session runtime API.
+	pub fn using<R>(
+		&self,
+		set: u64,
+		block: u32,
+		owner: &[u8],
+		generate: impl FnOnce(&[u8]) -> R,
+	) -> R {
+		assert!(!owner.is_empty(), "Use author_rotateKeysWithOwner for XMSS");
+		let end_set = set.checked_add(self.sets).expect("XMSS set range overflow");
+		let end_block = block.checked_add(self.blocks).expect("XMSS height range overflow");
+		assert!(set < end_set && block < end_block, "Empty XMSS voting window");
+		WINDOW::using(&mut (set + 1, end_set, block + 1, end_block), || generate(owner))
+	}
 }
 
 fn signing_input(mut encoded: &[u8]) -> Option<(u64, u32, Message)> {
@@ -173,8 +196,15 @@ impl RuntimeAppPublic for Public {
 		Vec::new()
 	}
 
-	fn generate_pair(_: Option<Vec<u8>>) -> Self {
-		panic!("provision an explicit XMSS signing range on the BEEFY node")
+	fn generate_pair(seed: Option<Vec<u8>>) -> Self {
+		// Recreating a key from a seed would lose its reservation history.
+		assert!(seed.is_none(), "XMSS requires a fresh random key");
+		let (first_set, last_set, first_block, last_block) =
+			WINDOW::with(|bounds| *bounds).expect("Missing XMSS voting window");
+		Self(
+			sp_io::crypto::beefy_xmss_generate(first_set, last_set, first_block, last_block)
+				.expect("XMSS key generation failed"),
+		)
 	}
 
 	fn sign<M: AsRef<[u8]>>(&self, _msg: &M) -> Option<Signature> {
@@ -192,22 +222,17 @@ impl RuntimeAppPublic for Public {
 		BeefyAuthorityId::verify(self, signature, msg.as_ref())
 	}
 
-	fn generate_proof_of_possession(&mut self, _owner: &[u8]) -> Option<Signature> {
-		#[cfg(feature = "std")]
-		{
-			sp_keystore::xmss::current()?
-				.beefy_xmss()?
-				.prove_ownership(&self.0, &ownership_message(_owner))
-				.map(Signature)
-		}
-		#[cfg(not(feature = "std"))]
-		None
+	fn generate_proof_of_possession(&mut self, owner: &[u8]) -> Option<Signature> {
+		sp_io::crypto::beefy_xmss_prove_ownership(&self.0, owner)?
+			.try_into()
+			.ok()
+			.map(Signature)
 	}
 
 	fn verify_proof_of_possession(&self, owner: &[u8], proof: &Signature) -> bool {
 		lean_xmss::verify(
 			&LeanXmssPublicKey::from_bytes(&self.0),
-			&ownership_message(owner),
+			&sp_io::beefy_xmss_ownership_message(owner),
 			&LeanXmssSignature::from_bytes(&proof.0),
 		)
 	}
@@ -243,13 +268,32 @@ mod tests {
 	}
 
 	#[test]
+	fn invalid_rotation_cannot_create_a_key() {
+		let store: KeystorePtr = MemoryKeystore::new().into();
+		let mut ext = sp_io::TestExternalities::default();
+		ext.register_extension(KeystoreExt::from(store.clone()));
+		ext.execute_with(|| {
+			let window = VotingWindow::POLKADOT_WEEK;
+			for (set, block, owner, seed) in [
+				(1, 1, &b""[..], None),
+				(u64::MAX, 1, b"alice", None),
+				(1, u32::MAX, b"alice", None),
+				(1, 1, b"alice", Some(vec![1])),
+			] {
+				assert!(std::panic::catch_unwind(|| {
+					window.using(set, block, owner, |owner| SessionKeys::generate(owner, seed))
+				})
+				.is_err());
+			}
+			assert!(Public::all().is_empty());
+		});
+	}
+
+	#[test]
 	fn queued_set_and_ownership_cannot_reuse_a_voting_leaf() {
 		let store: KeystorePtr = MemoryKeystore::new().into();
 		let keys = store.beefy_xmss().expect("memory store supports XMSS; qed");
-		let current =
-			Public(keys.generate_for_sessions(2..=3, 100..=102).expect("valid ranges; qed"));
 		let next = Public(keys.generate(4, 102..=104).expect("valid range; qed"));
-		assert_ne!(current, next);
 		let mut ext = sp_io::TestExternalities::default();
 		ext.register_extension(KeystoreExt::from(store));
 		ext.execute_with(|| {
@@ -261,8 +305,13 @@ mod tests {
 				}
 				.encode()
 			};
-			let mut session = SessionKeys { beefy: current };
-			let pop = session.create_ownership_proof(b"alice").expect("first proof; qed");
+			let window = VotingWindow { sets: 2, blocks: 3 };
+			let generated =
+				window.using(1, 99, b"alice", |owner| SessionKeys::generate(owner, None));
+			let mut session = generated.keys;
+			let current = session.beefy;
+			let pop = generated.proof;
+			assert_ne!(current, next);
 			assert!(session.ownership_proof_is_valid(b"alice", &pop.encode()));
 			assert!(current.verify_proof_of_possession(b"alice", &pop));
 			assert!(!current.verify_proof_of_possession(b"bob", &pop));

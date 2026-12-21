@@ -29,3 +29,4 @@ substrate-test-runtime = { workspace = true }
 
 [features]
 bls-experimental = ["substrate-test-runtime/bls-experimental"]
+xmss-experimental = ["substrate-test-runtime/xmss-experimental"]

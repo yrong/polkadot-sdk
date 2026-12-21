@@ -58,3 +58,7 @@ tempfile = { workspace = true }
 
 [features]
 test-helpers = []
+xmss-experimental = [
+	"sc-keystore/xmss-experimental",
+	"substrate-test-runtime-client/xmss-experimental",
+]
