@@ -1,10 +1,8 @@
-title: BEEFY migration to leanXMSS
+title: Experimental leanXMSS signing for BEEFY
 doc:
   - audience: Node Dev
     description: |
-      Enable `xmss-experimental` to test paired ECDSA and leanXMSS votes and XMSS authority
-      handovers. The reference implementation authenticates the next XMSS set through a second
-      signed payload entry and keeps the existing MMR leaf format.
+      Enable `xmss-experimental` to sign and verify BEEFY commitments with a single MMR root.
       Provision a fresh in-memory key for each validator set and voting range. Keys are lost
       on restart. The prototype does not support session key rotation or production use.
 crates:
@@ -15,6 +13,4 @@ crates:
   - name: sp-keystore
     bump: minor
   - name: sc-keystore
-    bump: minor
-  - name: pallet-beefy-mmr
     bump: minor

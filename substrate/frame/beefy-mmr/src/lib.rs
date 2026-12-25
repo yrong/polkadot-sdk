@@ -65,8 +65,6 @@ mod mock;
 #[cfg(test)]
 mod tests;
 mod weights;
-#[cfg(feature = "xmss-experimental")]
-pub mod xmss;
 
 /// A BEEFY consensus digest item with MMR root hash.
 pub struct DepositBeefyDigest<T>(core::marker::PhantomData<T>);
@@ -159,73 +157,6 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type BeefyNextAuthorities<T: Config> =
 		StorageValue<_, BeefyNextAuthoritySet<MerkleRootOf<T>>, ValueQuery>;
-
-	/// Governance may move only boundaries that are still in the future.
-	#[cfg(feature = "xmss-experimental")]
-	#[pallet::storage]
-	pub type XmssSchedule<T: Config> = StorageValue<_, xmss::Schedule>;
-
-	/// Actual activation is fixed by the first complete rotation.
-	#[cfg(feature = "xmss-experimental")]
-	#[pallet::storage]
-	pub type FirstXmssSet<T: Config> = StorageValue<_, sp_consensus_beefy::ValidatorSetId>;
-
-	/// The signing set authenticates the next set's XMSS keys.
-	#[cfg(feature = "xmss-experimental")]
-	#[pallet::storage]
-	pub type NextXmssRootBySet<T: Config> =
-		StorageMap<_, Twox64Concat, sp_consensus_beefy::ValidatorSetId, sp_core::H256>;
-
-	/// Once set, no report may rely on an ECDSA signature, including for historical sets.
-	#[cfg(feature = "xmss-experimental")]
-	#[pallet::storage]
-	pub type EcdsaEvidenceDisabled<T: Config> = StorageValue<_, bool, ValueQuery>;
-
-	#[pallet::error]
-	pub enum Error<T> {
-		#[cfg(feature = "xmss-experimental")]
-		InvalidSchedule,
-		#[cfg(feature = "xmss-experimental")]
-		BoundaryReached,
-	}
-
-	#[pallet::call]
-	impl<T: Config> Pallet<T> {
-		/// Set the earliest activation and ECDSA sunset without reclassifying past votes.
-		#[cfg(feature = "xmss-experimental")]
-		#[pallet::call_index(0)]
-		#[pallet::weight(T::DbWeight::get().reads_writes(2, 1))]
-		pub fn set_xmss_schedule(
-			origin: T::RuntimeOrigin,
-			schedule: xmss::Schedule,
-		) -> DispatchResult {
-			frame_system::ensure_root(origin)?;
-			ensure!(schedule.earliest_activation < schedule.sunset, Error::<T>::InvalidSchedule);
-			let current = pallet_beefy::ValidatorSetId::<T>::get();
-			let old = XmssSchedule::<T>::get();
-			let allowed = |old: Option<u64>, new: u64| {
-				old == Some(new) || (new > current && old.is_none_or(|value| value > current))
-			};
-			ensure!(
-				allowed(old.map(|s| s.earliest_activation), schedule.earliest_activation) &&
-					allowed(old.map(|s| s.sunset), schedule.sunset),
-				Error::<T>::BoundaryReached
-			);
-			XmssSchedule::<T>::put(schedule);
-			Ok(())
-		}
-
-		/// Emergency cutoff for a compromised ECDSA. Irreversible, so forged ECDSA evidence
-		/// can never slash again.
-		#[cfg(feature = "xmss-experimental")]
-		#[pallet::call_index(1)]
-		#[pallet::weight(T::DbWeight::get().writes(1))]
-		pub fn disable_ecdsa_evidence(origin: T::RuntimeOrigin) -> DispatchResult {
-			frame_system::ensure_root(origin)?;
-			EcdsaEvidenceDisabled::<T>::put(true);
-			Ok(())
-		}
-	}
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {

@@ -375,10 +375,6 @@ pub enum ConsensusLog<AuthorityId: Codec> {
 	/// MMR root hash.
 	#[codec(index = 3)]
 	MmrRoot(MmrRootHash),
-	/// Signing set ID and the root of the queued XMSS keys.
-	#[cfg(feature = "xmss-experimental")]
-	#[codec(index = 4)]
-	NextXmssRoot(ValidatorSetId, H256),
 }
 
 /// BEEFY vote message.
