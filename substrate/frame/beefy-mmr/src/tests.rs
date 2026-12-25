@@ -447,11 +447,12 @@ fn last_ecdsa_set_commits_to_the_first_xmss_set() {
 #[cfg(feature = "xmss-experimental")]
 #[test]
 fn xmss_root_covers_only_the_authorities_that_fit() {
-	FirstXmssSet::set(1);
+	FirstXmssSet::set(2);
 
 	new_test_ext(vec![1, 2, 3, 4]).execute_with(|| {
 		MaxAuthorities::set(1);
 		init_block(1, None);
+		init_block(2, None);
 
 		let set = |id, validator| BeefyNextAuthoritySet {
 			id,
@@ -461,7 +462,15 @@ fn xmss_root_covers_only_the_authorities_that_fit() {
 			)
 			.0]),
 		};
-		assert_eq!(BeefyMmr::authority_set_proof(), set(1, 1));
-		assert_eq!(BeefyMmr::next_authority_set_proof(), set(2, 3));
+		assert_eq!(BeefyMmr::authority_set_proof(), set(2, 3));
+		assert_eq!(BeefyMmr::next_authority_set_proof(), set(3, 3));
 	});
+}
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
+#[should_panic(expected = "genesis already announces set 1 with ECDSA keys")]
+fn genesis_rejects_a_switch_before_set_2() {
+	FirstXmssSet::set(1);
+	new_test_ext(vec![1, 2, 3, 4]);
 }

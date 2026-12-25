@@ -12,6 +12,9 @@ use sp_runtime::BoundToRuntimeAppPublic;
 ///
 /// List this after `pallet_beefy` in the session keys, because it overrides the roots that
 /// `pallet_beefy` triggers.
+///
+/// The set before `FirstSet` announces its root, so `FirstSet` must be at least two sets after the
+/// one that is active when this is deployed.
 pub struct XmssKeys<T, FirstSet>(PhantomData<(T, FirstSet)>);
 
 impl<T, FirstSet> BoundToRuntimeAppPublic for XmssKeys<T, FirstSet> {
@@ -27,6 +30,7 @@ impl<T: Config, FirstSet: Get<ValidatorSetId>> OneSessionHandler<T::AccountId>
 	where
 		I: Iterator<Item = (&'a T::AccountId, Public)>,
 	{
+		assert!(FirstSet::get() >= 2, "genesis already announces set 1 with ECDSA keys");
 	}
 
 	fn on_new_session<'a, I: 'a>(_changed: bool, validators: I, queued: I)
