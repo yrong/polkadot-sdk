@@ -390,6 +390,10 @@ impl Keystore for MemoryKeystore {
 	}
 
 	fn insert(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<(), ()> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == crate::BEEFY_XMSS {
+			return Err(());
+		}
 		self.keys
 			.write()
 			.entry(key_type)
@@ -446,6 +450,13 @@ mod tests {
 		let public_keys = store.ed25519_public_keys(ED25519);
 
 		assert!(public_keys.contains(&public.into()));
+	}
+
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn generic_insert_rejects_xmss_keys() {
+		let store = MemoryKeystore::new();
+		assert!(store.insert(crate::BEEFY_XMSS, "//Alice", &[1; 40]).is_err());
 	}
 
 	#[test]

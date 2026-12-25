@@ -190,6 +190,10 @@ impl Keystore for LocalKeystore {
 		suri: &str,
 		public: &[u8],
 	) -> std::result::Result<(), ()> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == sp_keystore::BEEFY_XMSS {
+			return Err(());
+		}
 		self.0.write().insert(key_type, suri, public).map_err(|_| ())
 	}
 
@@ -728,6 +732,11 @@ mod tests {
 		let public = keys.generate(3, 100..=101).expect("valid voting range; qed");
 		assert!(store.has_keys(&[(public.to_vec(), sp_keystore::BEEFY_XMSS)]));
 		assert_eq!(store.keys(sp_keystore::BEEFY_XMSS).unwrap(), vec![public.to_vec()]);
+
+		for store in [disk, store] {
+			assert!(store.insert(sp_keystore::BEEFY_XMSS, "//Alice", &[1; 40]).is_err());
+		}
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 	}
 
 	#[test]

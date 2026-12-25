@@ -39,7 +39,7 @@ use sp_core::{
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 /// Key type of BEEFY XMSS keys. Validators register them next to the ECDSA key, so they need
-/// their own ID.
+/// their own ID. They have no seed import: [`Keystore::insert`] must reject them.
 #[cfg(feature = "xmss-experimental")]
 pub const BEEFY_XMSS: KeyTypeId = KeyTypeId(*b"befx");
 
