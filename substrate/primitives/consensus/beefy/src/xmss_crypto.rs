@@ -3,7 +3,7 @@
 //! Experimental leanXMSS signing for BEEFY commitments with u32 block numbers.
 //! Keys are provisioned explicitly on the node. Session key generation is unsupported.
 
-use super::{AuthorityIdBound, BeefyAuthorityId, Commitment, RuntimeAppPublic, BEEFY_KEY_TYPE};
+use super::{AuthorityIdBound, BeefyAuthorityId, Commitment, RuntimeAppPublic};
 use alloc::vec::Vec;
 use codec::{Decode, DecodeAll, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use core::fmt;
@@ -141,7 +141,7 @@ impl BeefyAuthorityId for Public {
 			.ok_or_else(|| Error::ValidationError("Invalid BEEFY commitment".into()))?;
 		store
 			.beefy_xmss()
-			.ok_or(Error::KeyNotSupported(BEEFY_KEY_TYPE))?
+			.ok_or(Error::KeyNotSupported(Self::ID))?
 			.sign(&self.0, set_id, height, &message)
 	}
 
@@ -158,8 +158,7 @@ impl AuthorityIdBound for Public {
 }
 
 impl RuntimeAppPublic for Public {
-	// Validators register this key next to the ECDSA key, so it needs its own ID.
-	const ID: KeyTypeId = KeyTypeId(*b"befx");
+	const ID: KeyTypeId = sp_keystore::BEEFY_XMSS;
 	type Signature = Signature;
 	type ProofOfPossession = Signature;
 

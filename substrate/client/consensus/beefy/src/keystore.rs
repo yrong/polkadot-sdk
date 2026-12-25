@@ -18,7 +18,7 @@
 use codec::Decode;
 use log::warn;
 
-use sp_application_crypto::{key_types::BEEFY as BEEFY_KEY_TYPE, RuntimeAppPublic};
+use sp_application_crypto::RuntimeAppPublic;
 
 use sp_keystore::KeystorePtr;
 use std::marker::PhantomData;
@@ -49,8 +49,10 @@ impl<AuthorityId: AuthorityIdBound> BeefyKeystore<AuthorityId> {
 		let public: Vec<AuthorityId> = keys
 			.iter()
 			.filter(|k| {
-				store
-					.has_keys(&[(<AuthorityId as RuntimeAppPublic>::to_raw_vec(k), BEEFY_KEY_TYPE)])
+				store.has_keys(&[(
+					<AuthorityId as RuntimeAppPublic>::to_raw_vec(k),
+					<AuthorityId as RuntimeAppPublic>::ID,
+				)])
 			})
 			.cloned()
 			.collect();
@@ -133,7 +135,7 @@ impl<AuthorityId: AuthorityIdBound> From<Option<KeystorePtr>> for BeefyKeystore<
 
 #[cfg(test)]
 pub mod tests {
-	use sp_application_crypto::AppCrypto;
+	use sp_application_crypto::{key_types::BEEFY as BEEFY_KEY_TYPE, AppCrypto};
 	#[cfg(feature = "bls-experimental")]
 	use sp_consensus_beefy::ecdsa_bls_crypto;
 	use sp_consensus_beefy::{

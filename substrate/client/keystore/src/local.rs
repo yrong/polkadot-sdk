@@ -194,21 +194,17 @@ impl Keystore for LocalKeystore {
 	}
 
 	fn keys(&self, key_type: KeyTypeId) -> std::result::Result<Vec<Vec<u8>>, TraitError> {
-		let keys = self.0.read().raw_public_keys(key_type)?;
 		#[cfg(feature = "xmss-experimental")]
-		if key_type == sp_core::crypto::key_types::BEEFY {
-			return Ok(keys
-				.into_iter()
-				.chain(self.1.public_keys().into_iter().map(Vec::from))
-				.collect());
+		if key_type == sp_keystore::BEEFY_XMSS {
+			return Ok(self.1.public_keys().into_iter().map(Vec::from).collect());
 		}
-		Ok(keys)
+		self.0.read().raw_public_keys(key_type).map_err(|e| e.into())
 	}
 
 	fn has_keys(&self, public_keys: &[(Vec<u8>, KeyTypeId)]) -> bool {
 		public_keys.iter().all(|(p, t)| {
 			#[cfg(feature = "xmss-experimental")]
-			if *t == sp_core::crypto::key_types::BEEFY && p.len() == 40 {
+			if *t == sp_keystore::BEEFY_XMSS {
 				return self.1.contains(p);
 			}
 			self.0.read().key_phrase_by_type(p, *t).ok().flatten().is_some()
@@ -730,7 +726,8 @@ mod tests {
 		let store = LocalKeystore::in_memory();
 		let keys = store.beefy_xmss().expect("in-memory XMSS store; qed");
 		let public = keys.generate(3, 100..=101).expect("valid voting range; qed");
-		assert!(store.has_keys(&[(public.to_vec(), sp_core::crypto::key_types::BEEFY)]));
+		assert!(store.has_keys(&[(public.to_vec(), sp_keystore::BEEFY_XMSS)]));
+		assert_eq!(store.keys(sp_keystore::BEEFY_XMSS).unwrap(), vec![public.to_vec()]);
 	}
 
 	#[test]
