@@ -43,10 +43,29 @@ use sp_core::{
 	Pair,
 };
 
+#[cfg(not(feature = "xmss-experimental"))]
 impl_opaque_keys! {
 	pub struct MockSessionKeys {
 		pub dummy: pallet_beefy::Pallet<Test>,
 	}
+}
+
+#[cfg(feature = "xmss-experimental")]
+impl_opaque_keys! {
+	pub struct MockSessionKeys {
+		pub dummy: pallet_beefy::Pallet<Test>,
+		pub xmss: pallet_beefy_mmr::xmss::XmssKeys<Test, FirstXmssSet>,
+	}
+}
+
+#[cfg(feature = "xmss-experimental")]
+parameter_types! {
+	pub static FirstXmssSet: u64 = u64::MAX;
+}
+
+#[cfg(feature = "xmss-experimental")]
+pub fn mock_xmss_id(id: u64) -> sp_consensus_beefy::xmss_crypto::Public {
+	sp_consensus_beefy::xmss_crypto::Public([id as u8; 40])
 }
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -114,7 +133,7 @@ impl pallet_mmr::Config for Test {
 
 impl pallet_beefy::Config for Test {
 	type BeefyId = BeefyId;
-	type MaxAuthorities = ConstU32<100>;
+	type MaxAuthorities = MaxAuthorities;
 	type MaxNominators = ConstU32<1000>;
 	type MaxSetIdSessionEntries = ConstU64<100>;
 	type OnNewValidatorSet = BeefyMmr;
@@ -125,6 +144,7 @@ impl pallet_beefy::Config for Test {
 }
 
 parameter_types! {
+	pub static MaxAuthorities: u32 = 100;
 	pub LeafVersion: MmrLeafVersion = MmrLeafVersion::new(1, 5);
 }
 
@@ -196,7 +216,14 @@ pub fn new_test_ext_raw_authorities(authorities: Vec<(u64, BeefyId)>) -> TestExt
 	let session_keys: Vec<_> = authorities
 		.iter()
 		.enumerate()
-		.map(|(_, id)| (id.0 as u64, id.0 as u64, MockSessionKeys { dummy: id.1.clone() }))
+		.map(|(_, id)| {
+			let keys = MockSessionKeys {
+				dummy: id.1.clone(),
+				#[cfg(feature = "xmss-experimental")]
+				xmss: mock_xmss_id(id.0),
+			};
+			(id.0, id.0, keys)
+		})
 		.collect();
 
 	BasicExternalities::execute_with_storage(&mut t, || {

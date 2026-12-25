@@ -44,7 +44,10 @@ use sp_core::{bls381, ecdsa_bls381, KeccakHasher, proof_of_possession::ProofOfPo
 use crate::{Error, Result};
 
 /// A local based keystore that is either memory-based or filesystem-based.
-pub struct LocalKeystore(RwLock<KeystoreInner>);
+pub struct LocalKeystore(
+	RwLock<KeystoreInner>,
+	#[cfg(feature = "xmss-experimental")] sp_keystore::xmss::Keys,
+);
 
 impl LocalKeystore {
 	/// Create a local keystore from filesystem.
@@ -57,13 +60,21 @@ impl LocalKeystore {
 	/// correct private key. See [`SecretUri`](sp_core::crypto::SecretUri) for more information.
 	pub fn open<T: Into<PathBuf>>(path: T, password: Option<SecretString>) -> Result<Self> {
 		let inner = KeystoreInner::open(path, password)?;
-		Ok(Self(RwLock::new(inner)))
+		Ok(Self(
+			RwLock::new(inner),
+			#[cfg(feature = "xmss-experimental")]
+			Default::default(),
+		))
 	}
 
 	/// Create a local keystore in memory.
 	pub fn in_memory() -> Self {
 		let inner = KeystoreInner::new_in_memory();
-		Self(RwLock::new(inner))
+		Self(
+			RwLock::new(inner),
+			#[cfg(feature = "xmss-experimental")]
+			Default::default(),
+		)
 	}
 
 	/// Get a key pair for the given public key.
@@ -160,6 +171,12 @@ impl LocalKeystore {
 }
 
 impl Keystore for LocalKeystore {
+	#[cfg(feature = "xmss-experimental")]
+	fn beefy_xmss(&self) -> Option<&sp_keystore::xmss::Keys> {
+		// A filesystem store must not offer keys that disappear on restart.
+		self.0.read().path.is_none().then_some(&self.1)
+	}
+
 	/// Insert a new secret key.
 	///
 	/// WARNING: if the secret keypair has been manually generated using a password
@@ -173,17 +190,29 @@ impl Keystore for LocalKeystore {
 		suri: &str,
 		public: &[u8],
 	) -> std::result::Result<(), ()> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == sp_keystore::BEEFY_XMSS {
+			return Err(());
+		}
 		self.0.write().insert(key_type, suri, public).map_err(|_| ())
 	}
 
 	fn keys(&self, key_type: KeyTypeId) -> std::result::Result<Vec<Vec<u8>>, TraitError> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == sp_keystore::BEEFY_XMSS {
+			return Ok(self.1.public_keys().into_iter().map(Vec::from).collect());
+		}
 		self.0.read().raw_public_keys(key_type).map_err(|e| e.into())
 	}
 
 	fn has_keys(&self, public_keys: &[(Vec<u8>, KeyTypeId)]) -> bool {
-		public_keys
-			.iter()
-			.all(|(p, t)| self.0.read().key_phrase_by_type(p, *t).ok().flatten().is_some())
+		public_keys.iter().all(|(p, t)| {
+			#[cfg(feature = "xmss-experimental")]
+			if *t == sp_keystore::BEEFY_XMSS {
+				return self.1.contains(p);
+			}
+			self.0.read().key_phrase_by_type(p, *t).ok().flatten().is_some()
+		})
 	}
 
 	fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public> {
@@ -689,6 +718,25 @@ mod tests {
 		assert_eq!(key.public(), key2.public());
 
 		assert_eq!(store.public_keys::<ed25519::AppPublic>().unwrap()[0], key.public());
+	}
+
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn xmss_is_only_available_in_memory() {
+		let dir = TempDir::new().expect("temporary directory; qed");
+		let disk = LocalKeystore::open(dir.path(), None).expect("empty keystore; qed");
+		assert!(disk.beefy_xmss().is_none());
+
+		let store = LocalKeystore::in_memory();
+		let keys = store.beefy_xmss().expect("in-memory XMSS store; qed");
+		let public = keys.generate(3, 100..=101).expect("valid voting range; qed");
+		assert!(store.has_keys(&[(public.to_vec(), sp_keystore::BEEFY_XMSS)]));
+		assert_eq!(store.keys(sp_keystore::BEEFY_XMSS).unwrap(), vec![public.to_vec()]);
+
+		for store in [disk, store] {
+			assert!(store.insert(sp_keystore::BEEFY_XMSS, "//Alice", &[1; 40]).is_err());
+		}
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 	}
 
 	#[test]

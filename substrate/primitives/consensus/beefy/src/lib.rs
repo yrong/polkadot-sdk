@@ -38,6 +38,8 @@ mod payload;
 
 pub mod mmr;
 pub mod witness;
+#[cfg(feature = "xmss-experimental")]
+pub mod xmss_crypto;
 
 /// Test utilities
 #[cfg(feature = "std")]
@@ -48,15 +50,20 @@ pub use payload::{known_payloads, BeefyPayloadId, Payload, PayloadProvider};
 
 use alloc::vec::Vec;
 use codec::{Codec, Decode, DecodeWithMemTracking, Encode};
-use core::fmt::{Debug, Display};
+use core::fmt::Debug;
 use scale_info::TypeInfo;
 pub use sp_application_crypto::key_types::BEEFY as KEY_TYPE;
-use sp_application_crypto::{AppPublic, RuntimeAppPublic};
+#[cfg(not(feature = "xmss-experimental"))]
+use sp_application_crypto::AppPublic as AuthorityKey;
+use sp_application_crypto::RuntimeAppPublic;
+// XMSS needs a fallible, stateful signer and cannot expose the generic Pair::sign API.
+#[cfg(feature = "xmss-experimental")]
+use sp_core::ByteArray as AuthorityKey;
 use sp_core::H256;
 #[cfg(feature = "std")]
 use sp_keystore::KeystorePtr;
 use sp_runtime::{
-	traits::{Header as HeaderT, Keccak256, NumberFor},
+	traits::{Header as HeaderT, Keccak256, MaybeDisplay, Member, NumberFor},
 	OpaqueValue,
 };
 use sp_weights::Weight;
@@ -87,7 +94,13 @@ pub trait BeefyAuthorityId: RuntimeAppPublic {
 /// A trait bound which lists all traits which are required to be implemented by
 /// a BEEFY AuthorityId type in order to be able to be used in BEEFY Keystore
 pub trait AuthorityIdBound:
-	Ord + AppPublic + Display + BeefyAuthorityId<Signature = Self::BoundedSignature>
+	Ord
+	+ AuthorityKey
+	+ Member
+	+ core::hash::Hash
+	+ Codec
+	+ MaybeDisplay
+	+ BeefyAuthorityId<Signature = Self::BoundedSignature>
 {
 	/// Necessary bounds on the Signature associated with the AuthorityId
 	type BoundedSignature: Debug + Eq + PartialEq + Clone + TypeInfo + Codec + Send + Sync;

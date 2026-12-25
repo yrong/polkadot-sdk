@@ -216,9 +216,13 @@ fn extract_validation_context_should_work_correctly() {
 		let h2 = System::finalize();
 
 		// Check the MMR root log
-		let expected_mmr_root: [u8; 32] = array_bytes::hex_n_into_unchecked(
-			"9c26423184ad4f1c978df3b60294ad63b67b52b8e3bb8d831cabac40d98f7fb7",
-		);
+		// The extra XMSS session key changes the state root.
+		let expected_mmr_root: [u8; 32] =
+			array_bytes::hex_n_into_unchecked(if cfg!(feature = "xmss-experimental") {
+				"63c396653edac4f5035de66d04854936490dec182ae6f27b6670c60e7ae3e780"
+			} else {
+				"9c26423184ad4f1c978df3b60294ad63b67b52b8e3bb8d831cabac40d98f7fb7"
+			});
 
 		assert_eq!(
 			System::digest().logs,
@@ -405,4 +409,68 @@ fn ecdsa_to_eth_falls_back_to_zero_address_on_invalid_key() {
 	let addr2 = crate::BeefyEcdsaToEthereum::convert(mock_beefy_id(2));
 	assert_ne!(addr1, crate::FAILED_BEEFY_TO_ETH_ADDRESS.to_vec());
 	assert_ne!(addr1, addr2);
+}
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
+fn last_ecdsa_set_commits_to_the_first_xmss_set() {
+	let xmss_root = |ids: [u64; 2]| {
+		binary_merkle_tree::merkle_root::<Keccak256, _>(ids.map(|id| mock_xmss_id(id).0))
+	};
+	FirstXmssSet::set(2);
+
+	let mut ext = new_test_ext(vec![1, 2, 3, 4]);
+	let (parent_hash, first_xmss_set) = ext.execute_with(|| {
+		let last_ecdsa_set = BeefyMmr::next_authority_set_proof();
+		init_block(1, None);
+
+		// Set 1 still signs with ECDSA, but the queued set 2 is already committed by XMSS keys.
+		assert_eq!(BeefyMmr::authority_set_proof(), last_ecdsa_set);
+		let next = BeefyMmr::next_authority_set_proof();
+		assert_eq!(
+			next,
+			BeefyNextAuthoritySet { id: 2, len: 2, keyset_commitment: xmss_root([3, 4]) }
+		);
+		(System::parent_hash(), next)
+	});
+
+	let key = (<Test as pallet_mmr::Config>::INDEXING_PREFIX, 0u64, parent_hash).encode();
+	assert_eq!(read_mmr_leaf(&mut ext, key).beefy_next_authority_set, first_xmss_set);
+
+	ext.execute_with(|| {
+		init_block(2, None);
+		assert_eq!(BeefyMmr::authority_set_proof(), first_xmss_set);
+		assert_eq!(BeefyMmr::next_authority_set_proof().keyset_commitment, xmss_root([3, 4]));
+	});
+}
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
+fn xmss_root_covers_only_the_authorities_that_fit() {
+	FirstXmssSet::set(2);
+
+	new_test_ext(vec![1, 2, 3, 4]).execute_with(|| {
+		MaxAuthorities::set(1);
+		init_block(1, None);
+		init_block(2, None);
+
+		let set = |id, validator| BeefyNextAuthoritySet {
+			id,
+			len: 1,
+			keyset_commitment: binary_merkle_tree::merkle_root::<Keccak256, _>([mock_xmss_id(
+				validator,
+			)
+			.0]),
+		};
+		assert_eq!(BeefyMmr::authority_set_proof(), set(2, 3));
+		assert_eq!(BeefyMmr::next_authority_set_proof(), set(3, 3));
+	});
+}
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
+#[should_panic(expected = "genesis already announces set 1 with ECDSA keys")]
+fn genesis_rejects_a_switch_before_set_2() {
+	FirstXmssSet::set(1);
+	new_test_ext(vec![1, 2, 3, 4]);
 }

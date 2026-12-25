@@ -16,6 +16,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 codec = { features = ["derive"], workspace = true }
+lean_xmss = { optional = true, workspace = true }
 scale-info = { features = ["derive"], workspace = true }
 serde = { optional = true, features = ["alloc", "derive"], workspace = true }
 sp-api = { workspace = true }
@@ -37,6 +38,7 @@ w3f-bls = { features = ["std"], workspace = true, default-features = true }
 default = ["std"]
 std = [
 	"codec/std",
+	"lean_xmss?/std",
 	"scale-info/std",
 	"serde/std",
 	"sp-api/std",
@@ -66,3 +68,4 @@ bls-experimental = [
 	"sp-application-crypto/bls-experimental",
 	"sp-core/bls-experimental",
 ]
+xmss-experimental = ["dep:lean_xmss", "sp-keystore/xmss-experimental"]

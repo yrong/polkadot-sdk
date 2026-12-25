@@ -36,6 +36,8 @@ use std::{collections::HashMap, sync::Arc};
 /// A keystore implementation usable in tests.
 #[derive(Default, Clone)]
 pub struct MemoryKeystore {
+	#[cfg(feature = "xmss-experimental")]
+	xmss: Arc<crate::xmss::Keys>,
 	/// `KeyTypeId` maps to public keys and public keys map to private keys.
 	keys: Arc<RwLock<HashMap<KeyTypeId, HashMap<Vec<u8>, String>>>>,
 }
@@ -145,6 +147,11 @@ impl MemoryKeystore {
 }
 
 impl Keystore for MemoryKeystore {
+	#[cfg(feature = "xmss-experimental")]
+	fn beefy_xmss(&self) -> Option<&crate::xmss::Keys> {
+		Some(&self.xmss)
+	}
+
 	fn sr25519_public_keys(&self, key_type: KeyTypeId) -> Vec<sr25519::Public> {
 		self.public_keys::<sr25519::Pair>(key_type)
 	}
@@ -383,6 +390,10 @@ impl Keystore for MemoryKeystore {
 	}
 
 	fn insert(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<(), ()> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == crate::BEEFY_XMSS {
+			return Err(());
+		}
 		self.keys
 			.write()
 			.entry(key_type)
@@ -392,6 +403,10 @@ impl Keystore for MemoryKeystore {
 	}
 
 	fn keys(&self, key_type: KeyTypeId) -> Result<Vec<Vec<u8>>, Error> {
+		#[cfg(feature = "xmss-experimental")]
+		if key_type == crate::BEEFY_XMSS {
+			return Ok(self.xmss.public_keys().into_iter().map(Vec::from).collect());
+		}
 		let keys = self
 			.keys
 			.read()
@@ -402,9 +417,13 @@ impl Keystore for MemoryKeystore {
 	}
 
 	fn has_keys(&self, public_keys: &[(Vec<u8>, KeyTypeId)]) -> bool {
-		public_keys
-			.iter()
-			.all(|(k, t)| self.keys.read().get(t).and_then(|s| s.get(k)).is_some())
+		public_keys.iter().all(|(k, t)| {
+			#[cfg(feature = "xmss-experimental")]
+			if *t == crate::BEEFY_XMSS {
+				return self.xmss.contains(k);
+			}
+			self.keys.read().get(t).and_then(|s| s.get(k)).is_some()
+		})
 	}
 }
 
@@ -431,6 +450,13 @@ mod tests {
 		let public_keys = store.ed25519_public_keys(ED25519);
 
 		assert!(public_keys.contains(&public.into()));
+	}
+
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn generic_insert_rejects_xmss_keys() {
+		let store = MemoryKeystore::new();
+		assert!(store.insert(crate::BEEFY_XMSS, "//Alice", &[1; 40]).is_err());
 	}
 
 	#[test]
