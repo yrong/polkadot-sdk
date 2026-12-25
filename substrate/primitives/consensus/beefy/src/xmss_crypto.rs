@@ -158,7 +158,8 @@ impl AuthorityIdBound for Public {
 }
 
 impl RuntimeAppPublic for Public {
-	const ID: KeyTypeId = BEEFY_KEY_TYPE;
+	// Validators register this key next to the ECDSA key, so it needs its own ID.
+	const ID: KeyTypeId = KeyTypeId(*b"befx");
 	type Signature = Signature;
 	type ProofOfPossession = Signature;
 

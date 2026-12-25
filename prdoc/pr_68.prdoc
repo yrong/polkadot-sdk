@@ -5,7 +5,13 @@ doc:
       Enable `xmss-experimental` to sign and verify BEEFY commitments with a single MMR root.
       Provision a fresh in-memory key for each validator set and voting range. Keys are lost
       on restart. The prototype does not support session key rotation or production use.
+  - audience: Runtime Dev
+    description: |
+      `pallet_beefy_mmr::xmss::XmssKeys` is a second session key next to the ECDSA one. From a
+      configured set onwards, the MMR leaf commits to the XMSS keys of the next set.
 crates:
+  - name: pallet-beefy-mmr
+    bump: minor
   - name: sp-consensus-beefy
     bump: minor
   - name: sc-consensus-beefy
