@@ -5,6 +5,14 @@ doc:
       Enable `xmss-experimental` to sign and verify BEEFY commitments with a single MMR root.
       Provision a fresh in-memory key for each validator set and voting range. Keys are lost
       on restart. The prototype does not support session key rotation or production use.
+
+      Cargo ignores `[patch]` sections of dependencies. On Rust 1.93, a workspace outside this
+      repository that enables the feature must add this patch itself:
+
+      ```toml
+      [patch."https://github.com/leanEthereum/leanVM"]
+      keccak256 = { path = "<polkadot-sdk>/substrate/primitives/crypto/lean-keccak" }
+      ```
   - audience: Runtime Dev
     description: |
       `pallet_beefy_mmr::xmss::XmssKeys` is a second session key next to the ECDSA one. From a
