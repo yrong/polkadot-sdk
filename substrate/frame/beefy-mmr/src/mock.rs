@@ -133,7 +133,7 @@ impl pallet_mmr::Config for Test {
 
 impl pallet_beefy::Config for Test {
 	type BeefyId = BeefyId;
-	type MaxAuthorities = ConstU32<100>;
+	type MaxAuthorities = MaxAuthorities;
 	type MaxNominators = ConstU32<1000>;
 	type MaxSetIdSessionEntries = ConstU64<100>;
 	type OnNewValidatorSet = BeefyMmr;
@@ -144,6 +144,7 @@ impl pallet_beefy::Config for Test {
 }
 
 parameter_types! {
+	pub static MaxAuthorities: u32 = 100;
 	pub LeafVersion: MmrLeafVersion = MmrLeafVersion::new(1, 5);
 }
 

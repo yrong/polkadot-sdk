@@ -33,20 +33,21 @@ impl<T: Config, FirstSet: Get<ValidatorSetId>> OneSessionHandler<T::AccountId>
 	where
 		I: Iterator<Item = (&'a T::AccountId, Public)>,
 	{
-		let root = |keys: I| {
+		// `pallet_beefy` drops the validators above its `MaxAuthorities`.
+		let root = |keys: I, len: u32| {
 			binary_merkle_tree::merkle_root::<<T as pallet_mmr::Config>::Hashing, _>(
-				keys.map(|(_, key)| key.0),
+				keys.take(len as usize).map(|(_, key)| key.0),
 			)
 			.into()
 		};
 		BeefyAuthorities::<T>::mutate(|set| {
 			if set.id >= FirstSet::get() {
-				set.keyset_commitment = root(validators);
+				set.keyset_commitment = root(validators, set.len);
 			}
 		});
 		BeefyNextAuthorities::<T>::mutate(|set| {
 			if set.id >= FirstSet::get() {
-				set.keyset_commitment = root(queued);
+				set.keyset_commitment = root(queued, set.len);
 			}
 		});
 	}

@@ -443,3 +443,25 @@ fn last_ecdsa_set_commits_to_the_first_xmss_set() {
 		assert_eq!(BeefyMmr::next_authority_set_proof().keyset_commitment, xmss_root([3, 4]));
 	});
 }
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
+fn xmss_root_covers_only_the_authorities_that_fit() {
+	FirstXmssSet::set(1);
+
+	new_test_ext(vec![1, 2, 3, 4]).execute_with(|| {
+		MaxAuthorities::set(1);
+		init_block(1, None);
+
+		let set = |id, validator| BeefyNextAuthoritySet {
+			id,
+			len: 1,
+			keyset_commitment: binary_merkle_tree::merkle_root::<Keccak256, _>([mock_xmss_id(
+				validator,
+			)
+			.0]),
+		};
+		assert_eq!(BeefyMmr::authority_set_proof(), set(1, 1));
+		assert_eq!(BeefyMmr::next_authority_set_proof(), set(2, 3));
+	});
+}
