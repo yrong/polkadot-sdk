@@ -65,6 +65,8 @@ mod mock;
 #[cfg(test)]
 mod tests;
 mod weights;
+#[cfg(feature = "xmss-experimental")]
+pub mod xmss;
 
 /// A BEEFY consensus digest item with MMR root hash.
 pub struct DepositBeefyDigest<T>(core::marker::PhantomData<T>);

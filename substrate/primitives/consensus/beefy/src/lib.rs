@@ -36,8 +36,12 @@ extern crate alloc;
 mod commitment;
 mod payload;
 
+#[cfg(feature = "xmss-experimental")]
+pub mod ecdsa_or_xmss_crypto;
 pub mod mmr;
 pub mod witness;
+#[cfg(feature = "xmss-experimental")]
+pub mod xmss_crypto;
 
 /// Test utilities
 #[cfg(feature = "std")]
@@ -48,15 +52,17 @@ pub use payload::{known_payloads, BeefyPayloadId, Payload, PayloadProvider};
 
 use alloc::vec::Vec;
 use codec::{Codec, Decode, DecodeWithMemTracking, Encode};
-use core::fmt::{Debug, Display};
+use core::fmt::Debug;
 use scale_info::TypeInfo;
 pub use sp_application_crypto::key_types::BEEFY as KEY_TYPE;
-use sp_application_crypto::{AppPublic, RuntimeAppPublic};
+#[cfg(not(feature = "xmss-experimental"))]
+use sp_application_crypto::AppPublic as AuthorityKey;
+use sp_application_crypto::RuntimeAppPublic;
 use sp_core::H256;
 #[cfg(feature = "std")]
 use sp_keystore::KeystorePtr;
 use sp_runtime::{
-	traits::{Header as HeaderT, Keccak256, NumberFor},
+	traits::{Header as HeaderT, Keccak256, MaybeDisplay, Member, NumberFor},
 	OpaqueValue,
 };
 use sp_weights::Weight;
@@ -67,6 +73,12 @@ pub trait BeefyAuthorityId: RuntimeAppPublic {
 	/// Get all the public keys of the current type from a provided `Keystore`.
 	#[cfg(feature = "std")]
 	fn get_all_public_keys_from_store(store: KeystorePtr) -> Vec<impl AsRef<[u8]>>;
+
+	/// Does the store hold the private key of the current public key?
+	#[cfg(feature = "std")]
+	fn is_in_store(&self, store: &KeystorePtr) -> bool {
+		store.has_keys(&[(self.to_raw_vec(), Self::ID)])
+	}
 
 	/// Sign a message using the private key associated to the current public key.
 	///
@@ -84,10 +96,23 @@ pub trait BeefyAuthorityId: RuntimeAppPublic {
 	fn verify(&self, signature: &<Self as RuntimeAppPublic>::Signature, msg: &[u8]) -> bool;
 }
 
+/// What the BEEFY client needs from a raw key. XMSS needs a fallible, stateful signer, so its keys
+/// cannot expose the generic `Pair::sign` API of `AppPublic`.
+#[cfg(feature = "xmss-experimental")]
+pub trait AuthorityKey: for<'a> TryFrom<&'a [u8], Error = ()> {}
+#[cfg(feature = "xmss-experimental")]
+impl<T: for<'a> TryFrom<&'a [u8], Error = ()>> AuthorityKey for T {}
+
 /// A trait bound which lists all traits which are required to be implemented by
 /// a BEEFY AuthorityId type in order to be able to be used in BEEFY Keystore
 pub trait AuthorityIdBound:
-	Ord + AppPublic + Display + BeefyAuthorityId<Signature = Self::BoundedSignature>
+	Ord
+	+ AuthorityKey
+	+ Member
+	+ core::hash::Hash
+	+ Codec
+	+ MaybeDisplay
+	+ BeefyAuthorityId<Signature = Self::BoundedSignature>
 {
 	/// Necessary bounds on the Signature associated with the AuthorityId
 	type BoundedSignature: Debug + Eq + PartialEq + Clone + TypeInfo + Codec + Send + Sync;

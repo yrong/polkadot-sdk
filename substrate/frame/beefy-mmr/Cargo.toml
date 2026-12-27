@@ -79,3 +79,4 @@ runtime-benchmarks = [
 	"sp-runtime/runtime-benchmarks",
 	"sp-staking/runtime-benchmarks",
 ]
+xmss-experimental = ["sp-consensus-beefy/xmss-experimental"]

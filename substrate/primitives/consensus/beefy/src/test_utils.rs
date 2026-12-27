@@ -71,7 +71,9 @@ impl BeefySignerAuthority for <ecdsa_bls_crypto::AuthorityId as AppCrypto>::Pair
 /// Implement Keyring functionalities generically over AuthorityId
 impl<AuthorityId> Keyring<AuthorityId>
 where
-	AuthorityId: AuthorityIdBound + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
+	AuthorityId: AuthorityIdBound
+		+ AppCrypto
+		+ From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Public>,
 	<AuthorityId as AppCrypto>::Pair: BeefySignerAuthority,
 	<AuthorityId as RuntimeAppPublic>::Signature:
 		Send + Sync + From<<<AuthorityId as AppCrypto>::Pair as AppCrypto>::Signature>,

@@ -528,6 +528,7 @@ members = [
 	"substrate/primitives/crypto/ec-utils",
 	"substrate/primitives/crypto/hashing",
 	"substrate/primitives/crypto/hashing/proc-macro",
+	"substrate/primitives/crypto/lean-keccak",
 	"substrate/primitives/dap",
 	"substrate/primitives/database",
 	"substrate/primitives/debug-derive",
@@ -924,6 +925,7 @@ kvdb-memorydb = { version = "0.13.0" }
 kvdb-rocksdb = { version = "0.21.0" }
 kvdb-shared-tests = { version = "0.11.0" }
 landlock = { version = "0.3.0" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074", default-features = false }
 libc = { version = "0.2.155" }
 libfuzzer-sys = { version = "0.4" }
 libp2p = { version = "0.54.1" }
@@ -1527,6 +1529,9 @@ zombienet-configuration = { version = "0.5.2" }
 zombienet-orchestrator = { version = "0.5.2" }
 zombienet-sdk = { version = "0.5.2" }
 zstd = { version = "0.12.4", default-features = false }
+
+[patch."https://github.com/leanEthereum/leanVM"]
+keccak256 = { path = "substrate/primitives/crypto/lean-keccak" }
 
 [profile.release]
 # Polkadot runtime requires unwinding.
