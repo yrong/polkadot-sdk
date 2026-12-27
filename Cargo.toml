@@ -1341,7 +1341,7 @@ slot-range-helper = { path = "polkadot/runtime/common/slot_range_helper", defaul
 slotmap = { version = "1.0" }
 smallvec = { version = "1.11.0", default-features = false }
 # Prototype, shared with the relayer in Snowfork/snowbridge, `relayers-pq`.
-pq-light-client = { git = "https://github.com/Snowfork/snowbridge", rev = "9f1913b103bccf88c1a0876ffd96bdbd682ef282", default-features = false }
+pq-light-client = { path = "../snowbridge-public/relayers-pq/pq-proofs/light-client", default-features = false }
 snowbridge-beacon-primitives = { path = "bridges/snowbridge/primitives/beacon", default-features = false }
 snowbridge-core = { path = "bridges/snowbridge/primitives/core", default-features = false }
 snowbridge-inbound-queue-primitives = { path = "bridges/snowbridge/primitives/inbound-queue", default-features = false }
