@@ -856,4 +856,79 @@ mod tests {
 
 		assert_eq!(rounds.add_vote(vote), VoteImportResult::Invalid);
 	}
+
+	#[cfg(feature = "xmss-experimental")]
+	#[test]
+	fn quorum_can_need_votes_of_both_key_types() {
+		use crate::{justification::decode_and_verify_finality_proof, keystore::BeefyKeystore};
+		use codec::Encode;
+		use sp_consensus_beefy::{
+			ecdsa_or_xmss_crypto::{AuthorityId, Signature},
+			xmss_crypto, VersionedFinalityProof, KEY_TYPE,
+		};
+		use sp_keystore::{testing::MemoryKeystore, Keystore, KeystorePtr};
+
+		// XMSS votes need `u32` block numbers.
+		type Block = sp_runtime::generic::Block<
+			sp_runtime::generic::Header<u32, sp_runtime::traits::BlakeTwo256>,
+			sp_runtime::OpaqueExtrinsic,
+		>;
+
+		// Two authorities of each type, each with its own keystore. The quorum is three.
+		let stores: [KeystorePtr; 4] = core::array::from_fn(|_| MemoryKeystore::new().into());
+		let ids: Vec<_> = stores
+			.iter()
+			.enumerate()
+			.map(|(i, store)| {
+				if i % 2 == 0 {
+					let key = store.ecdsa_generate_new(KEY_TYPE, None).expect("new key; qed");
+					AuthorityId::Ecdsa(key.into())
+				} else {
+					let keys = store.beefy_xmss().expect("memory store supports XMSS; qed");
+					let key = keys.generate(1, 1..=1).expect("valid range; qed");
+					AuthorityId::Xmss(xmss_crypto::Public(key))
+				}
+			})
+			.collect();
+		let validators = ValidatorSet::new(ids.clone(), 1).unwrap();
+		let mut rounds = Rounds::<Block, AuthorityId>::new(1, validators.clone());
+		let commitment = Commitment {
+			block_number: 1,
+			payload: Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]),
+			validator_set_id: 1,
+		};
+		let msg = commitment.encode();
+		let votes: Vec<_> = stores
+			.into_iter()
+			.zip(&ids)
+			.map(|(store, id)| {
+				let keystore = BeefyKeystore::<AuthorityId>::from(Some(store));
+				assert_eq!(keystore.authority_id(&ids).as_ref(), Some(id));
+				assert_eq!(keystore.public_keys().unwrap(), vec![id.clone()]);
+				let signature = keystore.sign(id, &msg).unwrap();
+				VoteMessage { commitment: commitment.clone(), id: id.clone(), signature }
+			})
+			.collect();
+		for (i, vote) in votes.iter().enumerate() {
+			assert_eq!(matches!(vote.signature, Signature::Ecdsa(_)), i % 2 == 0);
+			for (j, id) in ids.iter().enumerate() {
+				assert_eq!(BeefyKeystore::verify(id, &vote.signature, &msg), i == j);
+			}
+		}
+
+		// Both ECDSA votes are not enough. One XMSS vote completes the round.
+		assert_eq!(rounds.add_vote(votes[0].clone()), VoteImportResult::Ok);
+		assert_eq!(rounds.add_vote(votes[2].clone()), VoteImportResult::Ok);
+		let VoteImportResult::RoundConcluded(signed) = rounds.add_vote(votes[1].clone()) else {
+			panic!("three of four votes conclude the round")
+		};
+		let proof = VersionedFinalityProof::V1(signed.clone()).encode();
+		assert!(decode_and_verify_finality_proof::<Block, _>(&proof, 1, &validators).is_ok());
+
+		// A signature of the other type does not count for a seat.
+		let mut swapped = signed;
+		swapped.signatures.swap(0, 1);
+		let proof = VersionedFinalityProof::V1(swapped).encode();
+		assert!(decode_and_verify_finality_proof::<Block, _>(&proof, 1, &validators).is_err());
+	}
 }

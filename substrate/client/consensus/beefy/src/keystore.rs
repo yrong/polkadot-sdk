@@ -46,16 +46,8 @@ impl<AuthorityId: AuthorityIdBound> BeefyKeystore<AuthorityId> {
 		let store = self.0.clone()?;
 
 		// we do check for multiple private keys as a key store sanity check.
-		let public: Vec<AuthorityId> = keys
-			.iter()
-			.filter(|k| {
-				store.has_keys(&[(
-					<AuthorityId as RuntimeAppPublic>::to_raw_vec(k),
-					<AuthorityId as RuntimeAppPublic>::ID,
-				)])
-			})
-			.cloned()
-			.collect();
+		let public: Vec<AuthorityId> =
+			keys.iter().filter(|k| k.is_in_store(&store)).cloned().collect();
 
 		if public.len() > 1 {
 			warn!(

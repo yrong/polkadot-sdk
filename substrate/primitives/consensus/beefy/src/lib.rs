@@ -36,6 +36,8 @@ extern crate alloc;
 mod commitment;
 mod payload;
 
+#[cfg(feature = "xmss-experimental")]
+pub mod ecdsa_or_xmss_crypto;
 pub mod mmr;
 pub mod witness;
 #[cfg(feature = "xmss-experimental")]
@@ -56,9 +58,6 @@ pub use sp_application_crypto::key_types::BEEFY as KEY_TYPE;
 #[cfg(not(feature = "xmss-experimental"))]
 use sp_application_crypto::AppPublic as AuthorityKey;
 use sp_application_crypto::RuntimeAppPublic;
-// XMSS needs a fallible, stateful signer and cannot expose the generic Pair::sign API.
-#[cfg(feature = "xmss-experimental")]
-use sp_core::ByteArray as AuthorityKey;
 use sp_core::H256;
 #[cfg(feature = "std")]
 use sp_keystore::KeystorePtr;
@@ -75,6 +74,12 @@ pub trait BeefyAuthorityId: RuntimeAppPublic {
 	#[cfg(feature = "std")]
 	fn get_all_public_keys_from_store(store: KeystorePtr) -> Vec<impl AsRef<[u8]>>;
 
+	/// Does the store hold the private key of the current public key?
+	#[cfg(feature = "std")]
+	fn is_in_store(&self, store: &KeystorePtr) -> bool {
+		store.has_keys(&[(self.to_raw_vec(), Self::ID)])
+	}
+
 	/// Sign a message using the private key associated to the current public key.
 	///
 	/// We can't access the private key directly, so we need to receive the store that contains it.
@@ -90,6 +95,13 @@ pub trait BeefyAuthorityId: RuntimeAppPublic {
 	/// Return `true` if signature over `msg` is valid for this id.
 	fn verify(&self, signature: &<Self as RuntimeAppPublic>::Signature, msg: &[u8]) -> bool;
 }
+
+/// What the BEEFY client needs from a raw key. XMSS needs a fallible, stateful signer, so its keys
+/// cannot expose the generic `Pair::sign` API of `AppPublic`.
+#[cfg(feature = "xmss-experimental")]
+pub trait AuthorityKey: for<'a> TryFrom<&'a [u8], Error = ()> {}
+#[cfg(feature = "xmss-experimental")]
+impl<T: for<'a> TryFrom<&'a [u8], Error = ()>> AuthorityKey for T {}
 
 /// A trait bound which lists all traits which are required to be implemented by
 /// a BEEFY AuthorityId type in order to be able to be used in BEEFY Keystore
