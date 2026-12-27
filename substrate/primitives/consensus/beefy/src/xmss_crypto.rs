@@ -113,11 +113,9 @@ fn ownership_message(owner: &[u8]) -> Message {
 fn signing_input(mut encoded: &[u8]) -> Option<(u64, u32, Message)> {
 	let bytes = encoded;
 	let commitment = Commitment::<u32>::decode_all(&mut encoded).ok()?;
-	// Only the canonical MMR payload has one encoding per finalized root.
-	let id = crate::known_payloads::MMR_ROOT_ID;
-	let root = commitment.payload.get_raw(&id)?;
-	if root.len() != 32 || commitment.payload != crate::Payload::from_single_entry(id, root.clone())
-	{
+	// The message covers every payload entry. A leaf signs one message, so all entries must be the
+	// same each time a block is voted on.
+	if commitment.payload.get_raw(&crate::known_payloads::MMR_ROOT_ID)?.len() != 32 {
 		return None;
 	}
 	let mut message = [0; lean_xmss::MESSAGE_LEN];
@@ -224,15 +222,30 @@ mod tests {
 	use sp_keystore::{testing::MemoryKeystore, KeystoreExt};
 
 	#[test]
-	fn a_second_payload_would_change_the_message_for_the_same_mmr_root() {
-		let mut vote = Commitment {
-			payload: Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]),
-			block_number: 100u32,
-			validator_set_id: 3,
+	fn other_payload_entries_are_signed_but_cannot_reuse_a_leaf() {
+		let store: KeystorePtr = MemoryKeystore::new().into();
+		let keys = store.beefy_xmss().expect("memory store supports XMSS; qed");
+		let key = Public(keys.generate(3, 100..=100).expect("valid range; qed"));
+		let vote =
+			|payload| Commitment { payload, block_number: 100u32, validator_set_id: 3 }.encode();
+		let sign = |msg: &[u8]| {
+			let sig = key.try_sign_with_store(store.clone(), msg).ok()??;
+			Signature::decode_all(&mut sig.as_ref()).ok()
 		};
-		assert!(signing_input(&vote.encode()).is_some());
-		vote.payload = vote.payload.push_raw(*b"zz", vec![1]);
-		assert!(signing_input(&vote.encode()).is_none());
+		let single = Payload::from_single_entry(MMR_ROOT_ID, vec![7; 32]);
+		let two = vote(single.clone().push_raw(*b"aa", vec![1]));
+
+		assert!(sign(&vote(Payload::from_single_entry(*b"aa", vec![7; 32]))).is_none());
+		assert!(sign(&vote(Payload::from_single_entry(MMR_ROOT_ID, vec![7; 31]))).is_none());
+		let sig = sign(&two).expect("the MMR root is present; qed");
+		assert!(BeefyAuthorityId::verify(&key, &sig, &two));
+		// The signature covers the other entry.
+		for other in [single.clone(), single.clone().push_raw(*b"aa", vec![2])] {
+			assert!(!BeefyAuthorityId::verify(&key, &sig, &vote(other)));
+		}
+		// The same MMR root with other entries is a different message.
+		assert!(sign(&vote(single)).is_none());
+		assert_eq!(sign(&two), Some(sig));
 	}
 
 	#[test]
