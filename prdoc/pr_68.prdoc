@@ -1,8 +1,11 @@
-title: Experimental leanXMSS signing for BEEFY
+title: Experimental leanXMSS keys next to ECDSA in BEEFY
 doc:
   - audience: Node Dev
     description: |
-      Enable `xmss-experimental` to sign and verify BEEFY commitments with a single MMR root.
+      Enable `xmss-experimental` to sign and verify BEEFY commitments with leanXMSS. The payload may
+      hold other entries next to the MMR root. The `ecdsa_or_xmss_crypto` key type lets one quorum
+      count ECDSA and XMSS votes, but no node uses it yet.
+
       Provision a fresh in-memory key for each validator set and voting range. Keys are lost
       on restart. The prototype does not support session key rotation or production use.
 
@@ -16,7 +19,8 @@ doc:
   - audience: Runtime Dev
     description: |
       `pallet_beefy_mmr::xmss::XmssKeys` is a second session key next to the ECDSA one. From a
-      configured set onwards, the MMR leaf commits to the XMSS keys of the next set.
+      configured set onwards, the authority root in the MMR leaf holds each validator's XMSS key, or
+      its ECDSA address if it only has a placeholder XMSS key.
 crates:
   - name: pallet-beefy-mmr
     bump: minor
