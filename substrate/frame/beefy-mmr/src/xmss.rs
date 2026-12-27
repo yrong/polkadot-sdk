@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Experimental switch of the BEEFY authority root from ECDSA to leanXMSS keys.
+//! Experimental move of the BEEFY authority root from ECDSA to leanXMSS keys.
 
 use crate::{BeefyAuthorities, BeefyNextAuthorities, Config};
 use core::marker::PhantomData;
-use frame_support::traits::{Get, OneSessionHandler};
+use frame_support::{
+	traits::{Get, OneSessionHandler},
+	BoundedVec,
+};
 use sp_consensus_beefy::{xmss_crypto::Public, ValidatorSetId};
-use sp_runtime::BoundToRuntimeAppPublic;
+use sp_runtime::{traits::Convert, BoundToRuntimeAppPublic};
 
-/// Session keys that replace the ECDSA authority root from set `FirstSet` onwards.
+/// Session keys that let each validator move from ECDSA to leanXMSS from set `FirstSet` onwards. A
+/// validator with a placeholder key keeps its ECDSA entry in the authority root.
 ///
-/// List this after `pallet_beefy` in the session keys, because it overrides the roots that
-/// `pallet_beefy` triggers.
+/// List this after `pallet_beefy` in the session keys, because it reads the ECDSA keys and
+/// overrides the roots that `pallet_beefy` sets.
 ///
 /// The set before `FirstSet` announces its root, so `FirstSet` must be at least two sets after the
 /// one that is active when this is deployed.
@@ -37,21 +41,27 @@ impl<T: Config, FirstSet: Get<ValidatorSetId>> OneSessionHandler<T::AccountId>
 	where
 		I: Iterator<Item = (&'a T::AccountId, Public)>,
 	{
-		// `pallet_beefy` drops the validators above its `MaxAuthorities`.
-		let root = |keys: I, len: u32| {
+		// `pallet_beefy` drops the validators above its `MaxAuthorities`, and so does the `zip`.
+		let root = |keys: I, ecdsa: BoundedVec<T::BeefyId, T::MaxAuthorities>| {
 			binary_merkle_tree::merkle_root::<<T as pallet_mmr::Config>::Hashing, _>(
-				keys.take(len as usize).map(|(_, key)| key.0),
+				keys.zip(ecdsa).map(|((_, xmss), ecdsa)| {
+					if xmss.is_placeholder() {
+						T::BeefyAuthorityToMerkleLeaf::convert(ecdsa)
+					} else {
+						xmss.into()
+					}
+				}),
 			)
 			.into()
 		};
 		BeefyAuthorities::<T>::mutate(|set| {
 			if set.id >= FirstSet::get() {
-				set.keyset_commitment = root(validators, set.len);
+				set.keyset_commitment = root(validators, pallet_beefy::Authorities::<T>::get());
 			}
 		});
 		BeefyNextAuthorities::<T>::mutate(|set| {
 			if set.id >= FirstSet::get() {
-				set.keyset_commitment = root(queued, set.len);
+				set.keyset_commitment = root(queued, pallet_beefy::NextAuthorities::<T>::get());
 			}
 		});
 	}

@@ -42,6 +42,14 @@ pub type AuthorityId = Public;
 /// BEEFY vote signature.
 pub type AuthoritySignature = Signature;
 
+impl Public {
+	/// Does this session key only mark a validator without an XMSS key? Its root is zero, and the
+	/// other bytes keep it unique, because session keys must not repeat.
+	pub fn is_placeholder(&self) -> bool {
+		self.0[..20] == [0; 20]
+	}
+}
+
 impl TryFrom<&[u8]> for Public {
 	type Error = ();
 	fn try_from(value: &[u8]) -> Result<Self, ()> {

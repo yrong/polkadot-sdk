@@ -446,6 +446,32 @@ fn last_ecdsa_set_commits_to_the_first_xmss_set() {
 
 #[cfg(feature = "xmss-experimental")]
 #[test]
+fn mixed_set_commits_to_the_key_of_each_seat() {
+	use sp_runtime::traits::Convert;
+
+	FirstXmssSet::set(2);
+	WithoutXmssKey::set(Some(4));
+
+	new_test_ext(vec![1, 2, 3, 4]).execute_with(|| {
+		init_block(1, None);
+
+		let mixed = BeefyNextAuthoritySet {
+			id: 2,
+			len: 2,
+			keyset_commitment: binary_merkle_tree::merkle_root::<Keccak256, _>([
+				mock_xmss_id(3).0.to_vec(),
+				crate::BeefyEcdsaToEthereum::convert(mock_beefy_id(4)),
+			]),
+		};
+		assert_eq!(BeefyMmr::next_authority_set_proof(), mixed);
+
+		init_block(2, None);
+		assert_eq!(BeefyMmr::authority_set_proof(), mixed);
+	});
+}
+
+#[cfg(feature = "xmss-experimental")]
+#[test]
 fn xmss_root_covers_only_the_authorities_that_fit() {
 	FirstXmssSet::set(2);
 

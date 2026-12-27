@@ -61,11 +61,16 @@ impl_opaque_keys! {
 #[cfg(feature = "xmss-experimental")]
 parameter_types! {
 	pub static FirstXmssSet: u64 = u64::MAX;
+	pub static WithoutXmssKey: Option<u64> = None;
 }
 
 #[cfg(feature = "xmss-experimental")]
 pub fn mock_xmss_id(id: u64) -> sp_consensus_beefy::xmss_crypto::Public {
-	sp_consensus_beefy::xmss_crypto::Public([id as u8; 40])
+	let mut key = [id as u8; 40];
+	if WithoutXmssKey::get() == Some(id) {
+		key[..20].fill(0);
+	}
+	sp_consensus_beefy::xmss_crypto::Public(key)
 }
 
 type Block = frame_system::mocking::MockBlock<Test>;
