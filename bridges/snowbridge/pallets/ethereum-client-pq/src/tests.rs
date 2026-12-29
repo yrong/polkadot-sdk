@@ -151,6 +151,23 @@ fn stale_and_early_updates_change_nothing() {
 	})
 }
 
+/// Someone sends the update first without its finality proof. The proof still gets in afterwards.
+#[test]
+fn stripped_finality_can_follow() {
+	bootstrapped(|| {
+		let full = next_finalizing();
+		assert_ok!(submit(&pq::Update { finality: None, ..full.clone() }));
+		let core = CurrentCore::<Test>::get();
+		assert_noop!(submit(&full), Error::<Test>::WrongVote);
+
+		let mut late = pq::Update { next_core: None, ..full };
+		late.confirmation.votes.clear();
+		assert_ok!(submit(&late));
+		assert_eq!((Some(latest_slot()), CurrentCore::<Test>::get()), (finalized(&late), core));
+		assert_noop!(submit(&late), Error::<Test>::IrrelevantUpdate);
+	})
+}
+
 /// One case for each kind of proof, to check that `pq-light-client` is really consulted.
 #[test]
 fn tampered_updates_change_nothing() {

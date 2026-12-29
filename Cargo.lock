@@ -19269,7 +19269,7 @@ checksum = "5b40af805b3121feab8a3c29f04d8ad262fa8e0561883e7653e024ae4479e6de"
 [[package]]
 name = "pq-light-client"
 version = "0.1.0"
-source = "git+https://github.com/Snowfork/snowbridge?rev=9f1913b103bccf88c1a0876ffd96bdbd682ef282#9f1913b103bccf88c1a0876ffd96bdbd682ef282"
+source = "git+https://github.com/yrong/snowbridge?rev=dceed35ec9d7a1433d10e958d2f5e76c047e9627#dceed35ec9d7a1433d10e958d2f5e76c047e9627"
 dependencies = [
  "hex",
  "parity-scale-codec",
@@ -24253,7 +24253,7 @@ dependencies = [
 [[package]]
 name = "slot-verify"
 version = "0.1.0"
-source = "git+https://github.com/Snowfork/snowbridge?rev=9f1913b103bccf88c1a0876ffd96bdbd682ef282#9f1913b103bccf88c1a0876ffd96bdbd682ef282"
+source = "git+https://github.com/yrong/snowbridge?rev=dceed35ec9d7a1433d10e958d2f5e76c047e9627#dceed35ec9d7a1433d10e958d2f5e76c047e9627"
 dependencies = [
  "lean_xmss",
  "sha2 0.10.9",
